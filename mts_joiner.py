@@ -4,42 +4,42 @@
 # SPDX-FileCopyrightText: 2026 szabiz <szabiz@yahoo.com>
 # Copyright (c) 2026 szabiz <szabiz@yahoo.com>
 """
-Lossless Video Toolkit 2.0 - veszteségmentes videó összefűző, kinyerő
+Lossless Video Toolkit 2.0 - lossless video joiner, extractor
 ===========================================================
-Az összefűző és kinyerő rész csak a Python standard könyvtárát használja (tkinter, struct, threading).
-A további modulok (vágó, FFmpeg-ablak, képeffektek, elemző) a külső FFmpeg-et és az opcionális VapourSynth-et
-csak különálló programként indítják; ezeket a program nem tartalmazza.
-Nincs újrakódolás: a Transport Stream csomagokat másolja, és közben
+The joiner and extractor part uses only the Python standard library (tkinter, struct, threading).
+The additional modules (cutter, FFmpeg window, video effects, analyzer) launch the external FFmpeg and
+the optional VapourSynth only as separate programs; the program does not include them.
+No re-encoding: it copies Transport Stream packets, and while doing so
 
-  * eltolja a PTS / DTS / PCR / ATS időbélyegeket, hogy a fájlok egymás után
-    folytonosan következzenek (a videó DTS-éhez igazítva),
-  * újraszámolja a continuity counter értékeket,
-  * a varratnál az átfedő hang-PES csomagokat eldobja (a hang nem csúszik el,
-    mert a hang és a videó ugyanazzal az eltolással kerül át),
-  * MP4 / MOV fájlokat is összefűz (a konténer táblái épülnek újra, a minták bájtra
-    azonosan másolódnak), ugyanazzal az ellenőrzéssel a kimeneten,
-  * MKV / WebM / MKA fájlokat is összefűz (csak a Cluster időbélyegek tolódnak el, a
-    blokkok bájtra azonosak; a SeekHead és a Cues újra készül), ugyanazzal az ellenőrzéssel,
-  * MPEG Program Stream (.mpg / .mpeg) és DVD VOB fájlokat is összefűz (SCR + PTS/DTS
-    eltolás, a hasznos adat bájtra azonos, a VOB NAV-csomagjai igazítva), ugyanazzal az
-    ellenőrzéssel a kimeneten,
-  * hangfájlokat is összefűz (.aac ADTS, .mp3, .mp2, .ac3, .eac3, .opus / .ogg; .m4a / .m4b az MP4-úton;
-    a hangkeretek bájtra azonosak, a címkék és az MP3 Xing-keret nem kerülnek át),
-  * hangsáv / képfolyam kinyerése és a hang cseréje TS / M2TS, MP4 / MOV és MKV fájlokban
-    (második fül; parancssorban: streams, extract, replace-audio),
-  * összefűzés előtt ellenőrzi a fájlok kompatibilitását (zöld/sárga/piros),
-  * jelzi, ha egy fájl az előzőnek a méretkorlát miatti FOLYTATÁSA (az előző fájl mérete és az
-    időbélyegek – PTS/DTS, PCR, ATS, SCR – alapján), és a listában varratminőséget is mutat
-    (kép-, hang- és óra-illesztés a varratnál, 0–100 pont),
-  * beépített súgó (F1 / Súgó gomb) magyarul és angolul: használat, a jelzések és az ellenőrzési
-    üzenetek jelentése; Jogi és Komponensek fül (licenc, harmadik féltől származó részek),
-  * összefűzés után visszaolvassa és ellenőrzi a kész fájlt (szerkezet, számlálók,
-    PCR/ATS, videó időzítés, hang keretek + CRC, A/V szinkron); hibás kimenetet
-    nem fogad el (<név>_HIBAS.m2ts néven megőrzi vizsgálatra).
+- shifts PTS / DTS / PCR / ATS timestamps so the files follow one another
+    contiguously (aligned to the video DTS),
+- recalculates continuity counter values,
+- drops overlapping audio PES packets at the seam (audio does not drift,
+    because audio and video are carried over with the same offset),
+- also joins MP4 / MOV files (container tables are rebuilt, samples are copied
+    byte-for-byte), with the same verification on output,
+- also joins MKV / WebM / MKA files (only Cluster timestamps are shifted,
+    blocks are byte-identical; SeekHead and Cues are rebuilt), with the same verification,
+- also joins MPEG Program Stream (.mpg / .mpeg) and DVD VOB files (SCR + PTS/DTS
+    shift, payload is byte-identical, VOB NAV packets adjusted), with the same
+    verification on output,
+- also joins audio files (.aac ADTS, .mp3, .mp2, .ac3, .eac3, .opus / .ogg; .m4a / .m4b via the MP4 path;
+    audio frames are byte-identical, tags and the MP3 Xing frame are not carried over),
+- audio track / video stream extraction and audio replacement in TS / M2TS, MP4 / MOV, and MKV files
+    (second tab; on command line: streams, extract, replace-audio),
+- checks file compatibility before joining (green/yellow/red),
+- indicates if a file is a CONTINUATION of the previous one due to a size limit (based on the previous
+    file's size and timestamps – PTS/DTS, PCR, ATS, SCR –), and also shows seam quality in the list
+    (video, audio, and clock alignment at the seam, 0–100 points),
+- built-in help (F1 / Help button) in Hungarian and English: usage, meaning of indicators and verification
+    messages; Legal and Components tab (license, third-party parts),
+- reads back and verifies the resulting file after joining (structure, counters,
+    PCR/ATS, video timing, audio frames + CRC, A/V sync); does not accept a faulty output
+    (retains it as <name>_HIBAS.m2ts for inspection).
 
-Használat:
-    python mts_joiner.py                       -> grafikus felület
-    python mts_joiner.py -o ki.m2ts a.mts b.mts  -> parancssor
+Usage:
+    python mts_joiner.py                       -> graphical interface
+    python mts_joiner.py -o out.m2ts a.mts b.mts  -> command line
 """
 import os
 import re
