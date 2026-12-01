@@ -10,7 +10,8 @@ Szerkesztő (kép + hang, hanghullám, kocka-pontos léptetés), vizsgálat (ffp
 átalakítás / pontos vágás grafikus felületen, a FELHASZNÁLÓ SAJÁT FFmpeg-jével.
 
 Licenc és működés:
-  * Saját fejlesztésű, eredeti kód MIT licenc alatt; csak a Python szabványos könyvtárát használja.
+  * Saját fejlesztésű, eredeti kód MIT licenc alatt; a Python szabványos könyvtárát használja. A Többsávos fül előnézete
+    opcionálisan használja a Pillow csomagot (MIT-CMU licenc), ha telepítve van; nélküle is minden működik.
   * Az FFmpeg-et NEM tartalmazza, nem csomagolja és nem tölti le. A felhasználó adja meg, hol van az
     ffmpeg / ffprobe / ffplay (a saját gépén telepítve). Amíg ezt nem teszi és nem kapcsolja be,
     a modul teljesen inaktív, külső programot nem indít.
@@ -24,6 +25,12 @@ Licenc és működés:
     Beállítás fülön a jelző törölhető, azaz a szöveg bármikor újra megnézhető.
 
 Használat: az mts_joiner.py "FFmpeg" füle nyitja (külön ablakban), vagy önállóan:  python lvt_ffmpeg.py [fájl]
+
+Változások a 2.0-s verzióban:
+  * ÚJ FÜL: "Többsávos vágó" (Szerkesztő és Átalakítás között). Külön fájlban él: lvt_multitrack.py (opcionális, mint az efekt.py:
+    ha hiányzik vagy hibás, a fül csak figyelmeztet). Ide csak a kapcsolat került: load_multitrack(), _MultitrackHost,
+    _build_multitrack(), mt_apply(), _mt_run(). A projekt az Átalakítás lista egyetlen elemeként ("▤ MT") jelenik meg,
+    a kodek / minőség / konténer az Átalakítás fül mezőiből jön.
 
 Változások az 1.8-as verzióban:
   * A Smart cut választása az export indításakor felugró, két leírt lehetőséget tartalmazó ablakba került; az Editor korábbi elrendezése visszaállt.
@@ -85,7 +92,7 @@ import time
 import lvt_smartcut
 import lvt_iframe
 
-MODULE_VERSION = "1.9"
+MODULE_VERSION = "2.0"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".lvt_ffmpeg.json")
 LANG = "en"          # default UI language (English); "hu" = Magyar
 
@@ -116,6 +123,50 @@ class CancelFlag(threading.Event):
 
 
 
+class _MultitrackHost:
+    """A Többsávos vágó (lvt_multitrack.MultitrackTab) hosztja: a FFmpeg panel állapotát és műveleteit adja át.
+    A modul csak ezeken a metódusokon át éri el a panelt; fordítva a panel semmit sem tud a modul belsejéről."""
+
+    def __init__(self, panel):
+        self._p = panel
+
+    def ff(self, quiet=False):
+        p = self._p
+        if not quiet:
+            return p._need()
+        if not p.v_enabled.get():
+            return None
+        path = p.v_ffmpeg.get().strip()
+        if not path or not os.path.isfile(path):
+            return None
+        return FFmpeg(path, p.v_ffprobe.get().strip(), p.v_ffplay.get().strip())
+
+    def status(self, text):
+        self._p._status(text)
+
+    def bg(self, work, done):
+        self._p._bg(work, done)
+
+    def toplevel(self):
+        return self._p.nb.winfo_toplevel()
+
+    def send_to_convert(self, project):
+        self._p.mt_apply(project)
+
+    def queue_items(self):
+        return [q for q in self._p.queue if q[0] != MT_MARK]
+
+    def editor_ranges(self):
+        ed = getattr(self._p, "editor", None)
+        if ed is None or not ed.src or not ed.info:
+            return None, []
+        rngs = ed._sel_ranges() or ([(0.0, ed.dur)] if ed.dur > 0 else [])
+        return ed.src, list(rngs)
+
+    def effects_vf(self, src, a, b):
+        return self._p.fx_vf(src, a, b)
+
+
 def load_analyzer():
     """Az opcionális lvt_analyzer.py (Videó-elemző) betöltése ugyanabból a mappából, mint az efekt.py.
     Visszatér: (modul, hibaszöveg). Modul nélkül a fül csak egy figyelmeztetést mutat."""
@@ -129,6 +180,25 @@ def load_analyzer():
     except Exception as e:      # noqa
         return None, "%s: %s" % (type(e).__name__, e)
     return lvt_analyzer, ""
+
+
+MT_MARK = "<Multitrack>"      # az Átalakítás lista egyetlen elemének "fájlneve", ha a lista a Többsávos vágó projektje
+
+
+def load_multitrack():
+    """Az opcionális lvt_multitrack.py (Többsávos vágó) betöltése ugyanabból a mappából, mint az efekt.py.
+    Visszatér: (modul, hibaszöveg). Modul nélkül a fül csak egy figyelmeztetést mutat, a program többi része működik."""
+    import os as _os
+    import sys as _sys
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    if here not in _sys.path:
+        _sys.path.insert(0, here)
+    try:
+        import lvt_multitrack
+    except Exception as e:      # noqa
+        return None, "%s: %s" % (type(e).__name__, e)
+    lvt_multitrack.LANG = "hu" if _("x", "y") == "x" else "en"
+    return lvt_multitrack, ""
 
 
 HELP_CONVERT_HU = (
@@ -561,12 +631,12 @@ class _AudioPump:
     RATE, STEP, DT = 48000, 3840, 0.02          # 20 ms = 3840 bájt (sztereó, 16 bit)
     PRE = 96000                                 # ~0,5 mp előtöltés
 
-    def __init__(self, ff, src, t0, dur, vol):
+    def __init__(self, ff, src, t0, dur, vol, af=""):
         self.ready, self.go, self.stop = threading.Event(), threading.Event(), threading.Event()
         self.go_at, self.t_real0, self.eof = 0.0, None, False
         self.pcm, self.lock = bytearray(), threading.Lock()
         ca = [ff.ffmpeg, "-v", "error", "-nostdin", "-ss", "%.3f" % max(0.0, t0), "-i", src, "-vn", "-sn",
-              "-af", "aresample=async=1:first_pts=0", "-ac", "2", "-ar", str(self.RATE), "-c:a", "pcm_s16le"]
+              "-af", (af + "," if af else "") + "aresample=async=1:first_pts=0", "-ac", "2", "-ar", str(self.RATE), "-c:a", "pcm_s16le"]
         if dur and dur > 0:
             ca += ["-t", "%.3f" % dur]
         ca += ["-f", "s16le", "-"]
@@ -984,14 +1054,158 @@ class FFmpeg:
             raise FFError(_("Nem olvasható a fájl.", "Cannot read the file."))
         return r
 
-    def probe(self, path):
+    def probe(self, path, measure=False):
+        """ffprobe JSON. measure=True: ahol a hang folyam bitrátája hiányzik (pl. YouTube webm / Opus), a csomagok
+        méretéből számolt értéket tölti be a bit_rate mezőbe (egyszeri végigolvasás; gyorsítótárazva)."""
         if not self.ffprobe:
             raise FFError(_("Az ffprobe nincs megadva.", "ffprobe is not set."))
         txt = self._run([self.ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", path], 60)
         try:
-            return json.loads(txt)
+            info = json.loads(txt)
         except ValueError:
             raise FFError("ffprobe JSON")
+        if measure:
+            rates = self.measure_audio_rates(path, info)
+            for st in info.get("streams", []):
+                r = rates.get(st.get("index"))
+                if r and st.get("codec_type") == "audio" and not _kbps(st.get("bit_rate")):
+                    st["bit_rate"] = str(int(r))
+                    st["_measured"] = True
+        return info
+
+    _RATE_CACHE = {}
+
+    @staticmethod
+    def _tag_secs(v):
+        m = re.match(r"^(\d+):(\d+):(\d+(?:\.\d+)?)$", str(v or "").strip())
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
+
+    def measure_audio_rates(self, path, info):
+        """{stream index: bit/s} a hiányzó bitrátájú hangfolyamokra: a csomagméretek összege / időtartam.
+        A fejlécben nem szereplő bitrátát (YouTube webm, vágott mkv) a lejátszók és a MediaInfo különben a
+        dekódolt formátumból számolnák ki (Opus 48 kHz sztereó 32 bites: 3072 kb/s)."""
+        need = []
+        for st in info.get("streams", []):
+            if st.get("codec_type") != "audio" or _kbps(st.get("bit_rate")):
+                continue
+            tg = st.get("tags") or {}
+            try:
+                bps = int(tg.get("BPS") or tg.get("BPS-eng") or 0)
+            except ValueError:
+                bps = 0
+            if bps > 0:
+                continue                     # a címkében már benne van
+            need.append(st)
+        if not need or not self.ffprobe:
+            return {}
+        try:
+            stt = os.stat(path)
+            key = (os.path.normcase(os.path.abspath(path)), stt.st_size, int(stt.st_mtime))
+        except OSError:
+            return {}
+        if key in self._RATE_CACHE:
+            return self._RATE_CACHE[key]
+        res = {}
+        try:
+            txt = self._run([self.ffprobe, "-v", "error", "-select_streams", "a", "-show_entries",
+                             "packet=stream_index,size", "-of", "csv=p=0", path], 900)
+        except FFError:
+            return {}
+        sizes = {}
+        for ln in txt.splitlines():
+            a = ln.strip().split(",")
+            if len(a) >= 2 and a[0].isdigit() and a[1].isdigit():
+                sizes[int(a[0])] = sizes.get(int(a[0]), 0) + int(a[1])
+        try:
+            fdur = float((info.get("format") or {}).get("duration") or 0)
+        except ValueError:
+            fdur = 0.0
+        for st in need:
+            tg = st.get("tags") or {}
+            dur = self._tag_secs(tg.get("DURATION") or tg.get("DURATION-eng"))
+            if dur <= 0:
+                try:
+                    dur = float(st.get("duration") or 0)
+                except ValueError:
+                    dur = 0.0
+            dur = dur or fdur
+            n = sizes.get(st.get("index"), 0)
+            if dur > 0 and n > 0:
+                res[st.get("index")] = int(n * 8 / dur)
+        self._RATE_CACHE[key] = res
+        return res
+
+    def audio_rates(self, path):
+        """A forrás hangfolyamainak bitrátája (bit/s) sorrendben; 0 = nem ismert."""
+        if path.lower().endswith(".txt"):                  # concat lista: az első szakasz adja az értéket
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    m = re.match(r"^file\s+'(.*)'\s*$", fh.readline().strip())
+                path = m.group(1).replace("'\\''", "'") if m else ""
+            except OSError:
+                path = ""
+        if not path or not os.path.isfile(path) or not self.ffprobe:
+            return []
+        info = self.probe(path, measure=True)
+        out = []
+        for st in info.get("streams", []):
+            if st.get("codec_type") != "audio":
+                continue
+            tg = st.get("tags") or {}
+            try:
+                tb = int(tg.get("BPS") or tg.get("BPS-eng") or 0)
+            except ValueError:
+                tb = 0
+            out.append(int(st.get("bit_rate") or 0) or tb)
+        return out
+
+    @staticmethod
+    def _bps_args(k, bps):
+        # a MediaInfo a BPS-t csak akkor veszi figyelembe, ha a _STATISTICS_TAGS is felsorolja (mint az mkvmerge-nél)
+        m = "-metadata:s:a:%d" % k
+        return [m, "BPS=%d" % bps, m, "_STATISTICS_TAGS=BPS DURATION", m, "_STATISTICS_WRITING_APP=lvt_ffmpeg"]
+
+    def bps_tags(self, cmd):
+        """Matroska / WebM kimenetnél a hangfolyamok BPS-címkéi (a konténer fejlécében nincs hangbitráta, a
+        MediaInfo és a lejátszók a BPS-ből olvassák). Másolásnál a forrás mért bitrátája, újrakódolásnál a -b:a."""
+        try:
+            if len(cmd) < 3 or not os.path.basename(str(cmd[0])).lower().startswith("ffmpeg"):
+                return []
+            out = str(cmd[-1])
+            fmt = ""
+            if "-f" in cmd[:-1]:
+                i = len(cmd) - 2 - list(reversed(cmd[:-1])).index("-f")
+                fmt = str(cmd[i + 1]).lower()
+            ext = os.path.splitext(out)[1].lower()
+            if not (fmt in ("matroska", "webm") or (not fmt and ext in (".mkv", ".mka", ".webm", ".mk3d"))):
+                return []
+            if any(str(x).startswith("BPS=") for x in cmd) or "-an" in cmd:
+                return []
+            args = [str(x) for x in cmd]
+
+            def val(flag):
+                return args[args.index(flag) + 1] if flag in args[:-1] else None
+            ac = val("-c:a") or val("-c")
+            if ac is None or any(re.match(r"^\d+:a:\d+", a) for a in args):
+                return []
+            if ac == "copy":
+                src = None
+                for i, a in enumerate(args[:-1]):
+                    if a == "-i":
+                        src = args[i + 1]
+                        break
+                rates = self.audio_rates(src) if src else []
+                return sum((self._bps_args(k, r) for k, r in enumerate(rates) if r > 0), [])
+            b = val("-b:a")
+            if b:
+                m = re.fullmatch(r"(\d+(?:\.\d+)?)([kKmM]?)", norm_bitrate(b))
+                if m:
+                    n = float(m.group(1)) * {"": 1, "k": 1000, "m": 1000000}[m.group(2).lower()]
+                    if n > 0:
+                        return self._bps_args(0, int(n))
+        except Exception:
+            pass
+        return []
 
     @staticmethod
     def stream_rows(info):
@@ -1579,6 +1793,9 @@ class FFmpeg:
         """Futtatja a parancsot; a -progress kimenetből számol százalékot. Siker: True.
         PipeCmd-nél (Képeffektek / VapourSynth) a vspipe képfolyama közvetlenül az ffmpeg-be megy (nincs köztes fájl)."""
         pipe = _PipeRun(cmd) if isinstance(cmd, PipeCmd) and cmd.sources else None
+        tags = self.bps_tags(cmd)
+        if tags:
+            cmd[-1:-1] = tags               # a kimenet elé (helyben: a PipeCmd tulajdonságai megmaradnak)
         t_start = time.time()
         if cancel is not None and hasattr(cancel, "can_keep"):
             cancel.can_keep = pipe is None          # részmentés csak a közvetlen ffmpeg-futásnál lehetséges
@@ -2114,6 +2331,8 @@ class FfmpegPanel:
         self.fx_reopen = {}     # EREDETI (forrás, kezdet, vég) kulcs -> {"state": ...}: a VapourSynth-es szakasz forrása a renderelt fájl,
                                 # de az újranyitáshoz (Szerkesztő / Átalakítás) az eredeti beállítások kellenek
         self._fx_win = None
+        self.mt_job = None      # a Többsávos vágó projektje (dict), ha az Átalakítás lista azt tartalmazza (MT_MARK elem)
+        self._mt_tab = None
 
         def V(value=""):
             return tk.StringVar(master=parent, value=value)
@@ -2183,6 +2402,8 @@ class FfmpegPanel:
         self.t_conv, self.t_conv_in = self._scroll_frame()
         self.t_edit = ttk.Frame(self.nb, padding=4)
         self.nb.add(self.t_edit, text=_("Szerkesztő", "Editor"))
+        self.t_mt = ttk.Frame(self.nb, padding=4)
+        self.nb.add(self.t_mt, text=_("Többsávos vágó", "Multitrack editor"))
         # az "Előnézet / vágási pont" fül nincs a füllistán (a Szerkesztő kiváltja); a t_prev keret csak
         # a háttérben marad, hogy a hozzá tartozó kód ne igényeljen módosítást
         self.nb.add(self.t_conv, text=_("Átalakítás / pontos vágás", "Convert / exact cut"))
@@ -2195,6 +2416,7 @@ class FfmpegPanel:
         self._build_preview()
         self._build_convert()
         self._build_analyzer()
+        self._build_multitrack()
         self.editor = VideoEditor(self, self.t_edit)
         self.nb.bind("<<NotebookTabChanged>>", self._tab_changed)
         ttk.Label(self.parent, textvariable=self.v_status, padding=(8, 2)).pack(fill="x")
@@ -2276,6 +2498,159 @@ class FfmpegPanel:
         tab.core = host                      # a panel állapotát használja (fájl, ffmpeg / ffprobe, nyelv)
         tab.build(f)
         self._analyzer = tab
+
+    def _build_multitrack(self):
+        """A „Többsávos vágó” fül (Szerkesztő és Átalakítás között). A fül az lvt_multitrack.py fájlban van;
+        ha az hiányzik vagy hibás, a fül csak figyelmeztet, a többi program nem sérül."""
+        from tkinter import filedialog as _lvm_fd
+        ttk, f = self.ttk, self.t_mt
+        mt, err = load_multitrack()
+        if mt is None:
+            ttk.Label(f, text=_("A Többsávos vágó nem tölthető be (lvt_multitrack.py hiányzik vagy hibás): ",
+                                "The multitrack editor could not be loaded (lvt_multitrack.py missing or broken): ") + err,
+                      wraplength=760, justify="left").pack(fill="x", pady=8)
+            return
+        try:
+            self._mt_tab = mt.create_tab(_MultitrackHost(self), f, self.tk, ttk, _lvm_fd, self.mb)
+        except Exception as e:      # noqa
+            self._mt_tab = None
+            ttk.Label(f, text=_("A Többsávos vágó indítása nem sikerült: ", "The multitrack editor failed to start: ")
+                      + "%s: %s" % (type(e).__name__, e), wraplength=760, justify="left").pack(fill="x", pady=8)
+
+    # ---- Többsávos vágó -> Átalakítás ----
+    def _mt_in_queue(self):
+        return self.mt_job is not None and any(q[0] == MT_MARK for q in self.queue)
+
+    def mt_apply(self, project):
+        """A Többsávos vágó „→ Átalakításra” gombja. A projekt az Átalakítás lista EGYETLEN elemeként jelenik meg; a kimenet
+        kodek-, minőség- és konténerbeállításait az Átalakítás fül mezői adják (a Kezdet / Vég mezőket a projekt nem használja)."""
+        mt, err = load_multitrack()
+        if mt is None:
+            self.mb.showwarning("FFmpeg", _("A Többsávos vágó modul nem tölthető be.\n\n", "The multitrack module could not be loaded.\n\n") + err)
+            return
+        try:
+            proj = mt.Project.from_dict(project)
+        except Exception as e:      # noqa
+            self.mb.showwarning("FFmpeg", str(e))
+            return
+        if self.queue and not self._mt_in_queue():
+            if not self.mb.askyesno("FFmpeg", _(
+                    "Az Átalakítás listában más szakaszok is vannak. A többsávos projekt önállóan íródik ki, ezért a lista "
+                    "jelenlegi tartalmát a projekt váltja fel.\n\nFolytatod?",
+                    "The Convert list holds other segments. A multitrack project is written on its own, so the list "
+                    "contents will be replaced by the project.\n\nContinue?")):
+                return
+        self.mt_job = project
+        self.queue = [(MT_MARK, 0.0, max(proj.duration(), 0.001))]
+        self._refresh_queue()
+        if proj.mode == "smart":        # Smart Cut projekt: a kodek / konténer a forrásból jön, a vágásszélek kódolódnak újra
+            self.o["vcodec"].set("copy")
+            self.o["acodec"].set("copy")
+        elif self.o["vcodec"].get().strip() in ("copy", ""):      # rétegezés, fade, effekt: a képet újra kell kódolni
+            self.o["vcodec"].set("libx264")
+            self.o["preset"].set("medium")
+            self.o["crf"].set("18")
+            self.o["pix_fmt"].set("yuv420p")
+            self.o["vbitrate"].set("")
+        self.nb.select(self.t_conv)
+        self._status(proj.summary() + _(" – add meg a kimeneti fájlt, majd Indítás.", " – set the output file, then Start."))
+
+    def _mt_run(self, ff, show_only=False):
+        """Az Átalakítás lista egyetlen eleme a Többsávos vágó projektje: a parancs a modulban áll össze
+        (egy filter_complex), a kodek / minőség / konténer az Átalakítás fül mezőiből jön."""
+        mt, err = load_multitrack()
+        if mt is None:
+            self.mb.showwarning("FFmpeg", _("A Többsávos vágó modul nem tölthető be.\n\n", "The multitrack module could not be loaded.\n\n") + err)
+            return
+        if len(self.queue) != 1 or self.mt_job is None:
+            self.mb.showwarning("FFmpeg", _(
+                "A többsávos projekt mellett más elem is van a listán. A projekt önállóan íródik ki: töröld a többi elemet "
+                "(vagy a projektet) a listáról.",
+                "The list holds other items besides the multitrack project. The project is written on its own: remove the "
+                "other items (or the project) from the list."))
+            return
+        if self.mt_job.get("mode") == "smart":
+            self._mt_run_smart(ff, mt, show_only)
+            return
+        if self.o["vcodec"].get().strip() in ("copy", ""):
+            if not self.mb.askyesno("FFmpeg", _(
+                    "A többsávos kimenethez a videót újra kell kódolni.\n\nÁtállítsam H.264 (libx264, CRF 18) kódolásra?",
+                    "Multitrack output needs the video re-encoded.\n\nSwitch to H.264 (libx264, CRF 18)?")):
+                return
+            self.o["vcodec"].set("libx264")
+            self.o["preset"].set("medium")
+            self.o["crf"].set("18")
+            self.o["pix_fmt"].set("yuv420p")
+            self.o["vbitrate"].set("")
+        o = self._opts()
+        out = o["out"].strip()
+        if not out and not show_only:
+            ext = self._default_ext()
+            if ext.lower() in (".webm",) and not self.o["vcodec"].get().strip().startswith("libvpx"):
+                ext = ".mp4"
+            out = self.fd.asksaveasfilename(parent=self.parent, defaultextension=ext, filetypes=self._save_types(),
+                                            initialfile="multitrack" + ext)
+            if not out:
+                return
+            out = os.path.normpath(out)
+            self.o["out"].set(out)
+        tmpdir = tempfile.mkdtemp(prefix="lvt_mt_")
+
+        def cleanup():
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+        try:
+            cmd, total, _tf, warns = mt.build_export(ff, self.mt_job, o, out or _("<cél fájl>", "<target file>"), tmpdir)
+        except Exception as e:      # noqa
+            cleanup()
+            self.mb.showwarning("FFmpeg", str(e))
+            return
+        if warns:
+            self._status(" ".join(warns))
+        txt = cmdline(cmd)
+        if show_only:
+            self.v_cmd.set(txt)
+            cleanup()
+            return
+        self.v_cmd.set(txt)
+        self.run_jobs(ff, [(cmd, total)], out=out, cleanup=cleanup)
+
+    def _mt_run_smart(self, ff, mt, show_only=False):
+        """Smart Cut mód: a forrás konténere / kodekjei megmaradnak, csak a vágásszélek kódolódnak újra (lvt_smartcut);
+        a több forrásfájl darabjai másolással fűződnek össze. A kodek- / minőségmezőket nem használja."""
+        try:
+            proj = mt.Project.from_dict(self.mt_job)
+            facts = {c.src: mt.get_facts(ff, c.src) for _t, c in proj.all_clips()}
+            plan = mt.smart_plan(proj, facts)
+        except Exception as e:      # noqa
+            self.mb.showwarning("FFmpeg", str(e))
+            return
+        ext = plan["ext"]
+        o = self._opts()
+        out = o["out"].strip()
+        txt = _("Smart Cut: %d forrásdarab-csoport, a vágásszélek újrakódolása, a többi másolás → %s",
+                "Smart Cut: %d source group(s), cut edges re-encoded, the rest copied → %s") % (len(plan["groups"]), ext)
+        if show_only:
+            self.v_cmd.set(txt)
+            return
+        if not out:
+            out = self.fd.asksaveasfilename(parent=self.parent, defaultextension=ext, filetypes=self._save_types(),
+                                            initialfile="multitrack" + ext)
+            if not out:
+                return
+        out = os.path.normpath(out)
+        fam = {".ts": "t", ".mts": "t", ".m2ts": "t", ".mkv": "k", ".mp4": "m", ".m4v": "m", ".mov": "m"}
+        if fam.get(os.path.splitext(out)[1].lower()) != fam.get(ext):
+            out = os.path.splitext(out)[0] + ext          # a Smart kimenet a forrás konténercsaládjában marad
+            self._status(_("A kimenet kiterjesztése a forráséhoz igazodott: ", "Output extension matched to the source: ") + ext)
+        self.o["out"].set(out)
+        try:
+            jobs, final, cleanup = mt.build_smart_jobs(ff, plan, out, overwrite=bool(o.get("overwrite", True)), cancel=self.cancel)
+        except Exception as e:      # noqa
+            self.mb.showwarning("FFmpeg", str(e))
+            return
+        self.v_cmd.set(txt)
+        self.run_jobs(ff, jobs, final=final, out=out, cleanup=cleanup)
 
     def show_help_convert(self):
         """„H” gomb: az Átalakítás oldal rövid súgója (nem modális ablak)."""
@@ -2387,7 +2762,7 @@ class FfmpegPanel:
         ttk.Label(rq, text=_("Több elemnél", "With several items"), width=14).pack(side="left")
         ttk.Radiobutton(rq, text=_("egy fájlba fűzve", "joined into one file"), variable=self.v_qmode,
                         value="join").pack(side="left")
-        ttk.Radiobutton(rq, text=_("külön fájlokba (cél_001, cél_002…)", "separate files (target_001, target_002…)"),
+        ttk.Radiobutton(rq, text=_("külön fájlokba (saját néven)", "separate files (own names)"),
                         variable=self.v_qmode, value="sep").pack(side="left", padx=10)
         rt = ttk.Frame(f)
         rt.pack(fill="x", pady=2)
@@ -2444,7 +2819,6 @@ class FfmpegPanel:
         for _v in (self.o["vcodec"], self.o["acodec"]):
             try:
                 _v.trace_add("write", self._upd_codec_desc)     # profil / előbeállítás is frissíti
-                _v.trace_add("write", self._upd_codec_fields)   # copy / none: a kódolási mezők inaktívak
             except Exception:
                 pass
         o = ttk.LabelFrame(f, text=_("Kimenet", "Output"), padding=4)
@@ -2490,6 +2864,12 @@ class FfmpegPanel:
         ed = getattr(self, "editor", None)
         if ed is None:
             return
+        mt = getattr(self, "_mt_tab", None)
+        if mt is not None and self.nb.select() == str(self.t_mt):
+            try:
+                mt.on_show()
+            except Exception:       # noqa
+                pass
         if self.nb.select() == str(self.t_edit):
             ed.on_show()
         else:
@@ -2606,7 +2986,7 @@ class FfmpegPanel:
             return
 
         def work():
-            info = ff.probe(path)
+            info = ff.probe(path, measure=True)      # hiányzó hangbitráta (YouTube webm): mérés a csomagokból
             try:
                 enc = ff.encoders()
             except FFError:
@@ -2635,6 +3015,7 @@ class FfmpegPanel:
 
     def _apply_source_settings(self, res):
         """A settings_from_probe eredményét beírja a mezőkbe; a konténer a kiterjesztést és a kodeklistákat is igazítja."""
+        self._src_res = dict(res)           # a másolás (copy) inaktív mezői ezt mutatják
         cont = res.get("container", "")
         # ismeretlen konténer: üres (ne maradjon az utoljára ismert); kézzel a listáról választható
         self.o["container"].set(cont if (cont and self._cont_known(cont)) else "")
@@ -2669,7 +3050,16 @@ class FfmpegPanel:
         return os.path.splitext(self.v_src.get().strip())[1] or ".mkv"
 
     def _browse_out(self):
-        p = self.fd.asksaveasfilename(parent=self.parent, defaultextension=self._default_ext())
+        cur = self.o["out"].get().strip()
+        kw = {}
+        if cur:
+            d, f = os.path.split(cur)
+            if d:
+                kw["initialdir"] = d
+            if f:
+                kw["initialfile"] = os.path.splitext(f)[0] + self._default_ext()
+        p = self.fd.asksaveasfilename(parent=self.parent, defaultextension=self._default_ext(),
+                                      filetypes=self._save_types(), **kw)
         if p:
             self.o["out"].set(p)
 
@@ -3086,8 +3476,58 @@ class FfmpegPanel:
                 out.append((title, rows(names, ms)))
         return out
 
+    def _upd_codec_fields(self):
+        # copy / none kodeknél a Videó / Hang keret minden beállító mezője inaktív (bitráta, Hz, CRF, …);
+        # csak a kodek-választó (és címkéje) meg a leíró sor marad él, hogy vissza lehessen váltani
+        try:
+            for kind, frm, cb, var, desc in (("v", getattr(self, "frm_v", None), getattr(self, "cb_v", None),
+                                              self.o["vcodec"], getattr(self, "lbl_vdesc", None)),
+                                             ("a", getattr(self, "frm_a", None), getattr(self, "cb_a", None),
+                                              self.o["acodec"], getattr(self, "lbl_adesc", None))):
+                if frm is None or cb is None:
+                    continue
+                if frm is getattr(self, "frm_v", None) and self._audio_only():
+                    continue                    # csak-hang konténer: a Videó keret teljesen inaktív marad
+                n = codec_name(var.get() or "")
+                plain = n in ("copy", "none")
+                self._set_children_state(frm, not plain)
+                if n == "copy":
+                    # másolásnál az inaktív mezők a FORRÁS tényleges adatait mutatják (bitráta, Hz, csatorna …);
+                    # csak az üres mezőt töltjük, a kézzel beírt érték megmarad
+                    src = getattr(self, "_src_res", None) or {}
+                    for k in (("vbitrate", "scale", "fps", "pix_fmt") if kind == "v"
+                              else ("abitrate", "achannels", "arate")):
+                        if src.get(k) and not (self.o[k].get() or "").strip():
+                            self.o[k].set(src[k])
+                if plain:
+                    keep = [cb, desc]
+                    try:
+                        keep += list(frm.grid_slaves(row=0, column=0))      # a „codec” felirat
+                    except Exception:
+                        pass
+                    for w in keep:
+                        try:
+                            if w is not None and hasattr(w, "state"):
+                                w.state(["!disabled"])
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+    def _save_types(self):
+        # a mentés ablak fájltípus-listája: a választott konténer kiterjesztései elöl (a kiválasztott az első)
+        e = self._default_ext()
+        exts = [x for x in self._ext_list() if x != e]
+        cont = (self.o["container"].get() or "").strip() or _("Kimenet", "Output")
+        types = [("%s (%s)" % (cont, e), "*" + e)]
+        for x in exts:
+            types.append(("%s (%s)" % (cont, x), "*" + x))
+        types.append((_("Minden fájl", "All files"), "*.*"))
+        return types
+
     def _upd_codec_desc(self, *_a):
         # a kodekmező melletti/alatti címke: a kiválasztott kodek rövid leírása és figyelmeztetése
+        self._upd_codec_fields()
         for kind, lbl, var in (("v", getattr(self, "lbl_vdesc", None), self.o["vcodec"]),
                                ("a", getattr(self, "lbl_adesc", None), self.o["acodec"])):
             if lbl is None:
@@ -3388,29 +3828,6 @@ class FfmpegPanel:
         self._upd_ext_in_out()
         self._upd_cont_hint()
         self._upd_codec_desc()
-        self._upd_codec_fields()
-
-    def _upd_codec_fields(self, *_a):
-        """Másolásnál (copy), kihagyásnál (none) vagy üres kodeknél nincs újrakódolás, ezért a hozzá tartozó mezők
-        (preset, CRF, bitráta, méret, fps, pix_fmt, hwaccel, GOP, -vf, deinterlace / csatorna, Hz, dB, -af)
-        inaktívak. A kodek-választó és a leíró sor megmarad. Csak-hang konténernél a Videó-keretet az
-        _apply_container kapcsolja ki teljesen."""
-        try:
-            audio_only = self._audio_only()
-        except Exception:
-            audio_only = False
-        for frm, keep, var, skip in (
-                (getattr(self, "frm_v", None), (getattr(self, "cb_v", None), getattr(self, "lbl_vdesc", None)),
-                 self.o["vcodec"], audio_only),
-                (getattr(self, "frm_a", None), (getattr(self, "cb_a", None), getattr(self, "lbl_adesc", None)),
-                 self.o["acodec"], False)):
-            if frm is None or skip:
-                continue
-            off = (var.get() or "").strip() in ("copy", "none", "")
-            for w in frm.winfo_children():
-                if any(w is k for k in keep):
-                    continue
-                self._set_children_state(w, not off)
 
     def _upd_ext_in_out(self):
         # a célfájl kiterjesztése a kiválasztott kiterjesztéshez igazodik
@@ -3500,6 +3917,9 @@ class FfmpegPanel:
             ff = self._need()
             if not ff:
                 return
+            if self._mt_in_queue():
+                self._mt_run(ff, show_only=True)
+                return
             src, a, b = self.queue[0]
             oo = self._opts()
             sep = self.v_qmode.get() == "sep"
@@ -3585,6 +4005,10 @@ class FfmpegPanel:
 
     def q_effects(self):
         """Az Átalakítás lista kijelölt (ha nincs: az összes) szakaszát megnyitja újra szerkesztésre a Képeffektekben."""
+        if self._mt_in_queue():
+            self.mb.showinfo("FFmpeg", _("A lista a Többsávos vágó projektje: az effekteket a Többsávos vágó fülön, klipenként állítsd.",
+                                         "The list holds the multitrack project: set effects per clip on the Multitrack editor tab."))
+            return
         sel = sorted(int(i) for i in self.qtree.selection() if int(i) < len(self.queue)) or list(range(len(self.queue)))
         if not sel:
             self.mb.showinfo("FFmpeg", _("A lista üres. A Szerkesztőben jelölj ki szakaszt, és használd a „→ Kijelöltek a Képeffektekre” gombot.",
@@ -3724,6 +4148,8 @@ class FfmpegPanel:
         self._refresh_queue()
 
     def _refresh_queue(self, select=None):
+        if self.mt_job is not None and not any(q[0] == MT_MARK for q in self.queue):
+            self.mt_job = None          # a projekt elemét törölték a listáról
         for i in self.qtree.get_children():
             self.qtree.delete(i)
         keys = {self._fx_key(*q) for q in self.queue}
@@ -3731,7 +4157,7 @@ class FfmpegPanel:
         for n, (src, a, b) in enumerate(self.queue):
             f = self.fx.get(self._fx_key(src, a, b))
             self.qtree.insert("", "end", iid=str(n), values=(n + 1, os.path.basename(src), fmt_time(a), fmt_time(b),
-                                                             fmt_time(b - a), ("✓ FX+VS" if f.get("vs") else "✓ FX") if f and (f.get("vf") or f.get("vs")) else "–"))
+                                                             fmt_time(b - a), "▤ MT" if src == MT_MARK else (("✓ FX+VS" if f.get("vs") else "✓ FX") if f and (f.get("vf") or f.get("vs")) else "–")))
         for i in (select or []):
             if 0 <= i < len(self.queue):
                 self.qtree.selection_add(str(i))
@@ -4029,15 +4455,46 @@ class FfmpegPanel:
         self._status(_("Kulcskocka-elemzés és átalakítás folyamatban…", "Analysing keyframes and converting…"))
         self._bg(work, done)
 
+    def _sep_targets(self, items, out):
+        """Külön fájlba mentésnél az elemek kimeneti útvonala. Több KÜLÖNBÖZŐ forrásnál mindegyik a SAJÁT nevén kerül a
+        mentési ablakban választott mappába és kiterjesztéssel; csak ütközésnél (ugyanaz a név már foglalt a mappában, vagy a forrás
+        maga az: azonos kiterjesztésnél felülírná) kap név_001, név_002… végződést. Más konténernél az eredeti név marad.
+        Egyetlen forrás több szakasza: a megadott név + _001, _002… (mint eddig)."""
+        base, ext = os.path.splitext(out)
+        outdir = os.path.dirname(out)
+        norm = lambda q: os.path.normcase(os.path.abspath(q))
+        srcs = {norm(it[0]) for it in items}
+        if len(srcs) == 1:
+            return ["%s_%03d%s" % (base, i + 1, ext) for i in range(len(items))]
+        stems = [os.path.splitext(os.path.basename(it[0]))[0] for it in items]
+        taken = set(srcs)           # a forrásfájlokat soha nem írjuk felül
+        res = []
+        for stem in stems:
+            tg = os.path.join(outdir, stem + ext)
+            if norm(tg) in taken or os.path.exists(tg):
+                k = 1
+                while True:
+                    tg = os.path.join(outdir, "%s_%03d%s" % (stem, k, ext))
+                    if norm(tg) not in taken and not os.path.exists(tg):
+                        break
+                    k += 1
+            taken.add(norm(tg))
+            res.append(tg)
+        return res
+
     def _queue_jobs_classic(self, ff):
         """A lista szakaszaiból ffmpeg-munkák; több elemnél: részenként kódolás + egybefűzés. -> (jobs, final, cleanup, out)"""
         items = list(self.queue)
         o = self._opts()
         out = o["out"].strip()
         if not out:
-            ext = self._default_ext()       # a kiválasztott kiterjesztés (nem a forrásfájlé)
-            out = self.fd.asksaveasfilename(parent=self.parent, defaultextension=ext,
-                                            initialfile=os.path.splitext(os.path.basename(items[0][0]))[0] + self.q_suffix + ext)
+            ext = self._default_ext()
+            # külön fájlokba, több forrásnál: minden fájl a saját nevén mentődik, ezért a javasolt név _cut nélküli
+            multi_sep = (len(items) > 1 and self.v_qmode.get() == "sep"
+                         and len({os.path.normcase(os.path.abspath(it[0])) for it in items}) > 1)
+            out = self.fd.asksaveasfilename(parent=self.parent, defaultextension=ext, filetypes=self._save_types(),
+                                            initialfile=os.path.splitext(os.path.basename(items[0][0]))[0]
+                                            + ("" if multi_sep else self.q_suffix) + ext)
             if not out:
                 return None
             out = os.path.normpath(out)
@@ -4047,16 +4504,21 @@ class FfmpegPanel:
         if len(items) > 1 and self.v_qmode.get() == "sep":
             # KÜLÖN FÁJLOK: minden szakasz önálló fájl (cél_001, cél_002…), nincs egybefűzés
             jobs = []
-            for i, (src, a, b) in enumerate(items):
+            targets = self._sep_targets(items, out)
+            for (src, a, b), tg in zip(items, targets):
                 oo = dict(o)
-                oo.update(src=src, start=fmt_time(a), end=fmt_time(b), out="%s_%03d%s" % (base, i + 1, ext),
+                oo.update(src=src, start=fmt_time(a), end=fmt_time(b), out=tg,
                           fx_vf=self.fx_vf(src, a, b), fx_vs=self.fx_vs(src, a, b))
                 try:
                     jobs.append(ff.build_convert(oo, b - a))
                 except FFError as ex:
                     self.mb.showwarning("FFmpeg", str(ex))
                     return None
-            shown = "%s_001%s … %s_%03d%s  (%d %s)" % (base, ext, base, len(items), ext, len(items), _("fájl", "files"))
+            if len(targets) > 1:
+                shown = "%s … %s  (%d %s)" % (os.path.basename(targets[0]), os.path.basename(targets[-1]), len(items), _("fájl", "files"))
+                shown = os.path.dirname(targets[0]) + os.sep + shown
+            else:
+                shown = targets[0]
             return jobs, None, None, shown
         if len(items) > 1 and ff.join_ok(o):
             # ÚJRAKÓDOLÁS: a szakaszok vágása és egybefűzése EGY menetben, egyetlen szűrőgráffal -> a kép és a hang
@@ -4113,6 +4575,9 @@ class FfmpegPanel:
         if self.queue:
             ff = self._need()
             if not ff:
+                return
+            if self._mt_in_queue():
+                self._mt_run(ff)
                 return
             if self._fx_active() and self.o["vcodec"].get().strip() in ("copy", ""):
                 if not self.mb.askyesno("FFmpeg", _(
