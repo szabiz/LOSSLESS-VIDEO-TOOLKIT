@@ -19,6 +19,13 @@ if errorlevel 1 (
 py -3 -m pip install --upgrade -r requirements-build.txt
 if errorlevel 1 exit /b 1
 
+rem Python- es Pillow-verzio; a Pillow kotelezo (gyorsabb, jobb kep-kezeles), ha hianyzik vagy nem toltheto be, leall
+py -3 -c "import sys; print('Python', sys.version); from PIL import Image, ImageTk, __version__; Image.new('RGB', (1, 1)); print('Pillow', __version__)"
+if errorlevel 1 (
+    echo A Pillow hianyzik vagy nem mukodik ezzel a Pythonnal. Telepitsd: py -3 -m pip install pillow
+    exit /b 1
+)
+
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 py -3 -m PyInstaller --noconfirm --clean LVT.spec
@@ -42,6 +49,13 @@ if errorlevel 1 (
     echo A licencfajlok gyujtese sikertelen.
     exit /b 1
 )
+
+rem a Pillow kotelezo resze a csomagnak - ha nem kerult bele, a build hibas
+if not exist "dist\LVT\_internal\PIL\" (
+    echo A Pillow nem kerult a csomagba - ellenorizd az LVT.spec fajlt ^(excludes^).
+    exit /b 1
+)
+
 if exist README.md copy /y README.md dist\LVT\ >nul
 xcopy /e /i /y examples dist\LVT\examples >nul
 
