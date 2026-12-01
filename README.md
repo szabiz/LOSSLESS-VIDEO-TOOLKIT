@@ -252,3 +252,13 @@ Distribute the whole `dist\LVT` folder (the `_internal` folder is required). The
 **License:** MIT (see [`LICENSE`](LICENSE)). Third-party notices: [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
 
 The program is provided "AS IS", without warranty of any kind. Use it only with recordings you have the right to use. Always keep a backup of important recordings.
+
+### Screenshots
+
+![Main Interface](UTTsp_0.jpg)
+
+![Voice Models](UTTsp_1.jpg)
+
+![Piper Settings](UTTsp_2.jpg)
+
+![Supertonic Settings](UTTsp_3.jpg)
