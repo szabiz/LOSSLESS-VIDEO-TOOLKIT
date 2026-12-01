@@ -9,8 +9,9 @@ Usage (called by build_exe.bat):  python collect_licenses.py dist\\LVT\\licenses
 1. Everything from the `licenses` source folder (official texts: Tcl/Tk, OpenSSL, libffi, PyInstaller,
    a reference copy of the Python license and of Python's "incorporated software" notices).
 2. The license file of the Python installation actually used for the build (overwrites the reference copy).
-3. The license files of the installed Pillow wheel, if Pillow is installed (it is then bundled into the exe;
-   the wheel's license file also contains the licenses of the libraries Pillow itself bundles).
+3. The license files of the installed Pillow wheel. Pillow is a required part of the exe, so the script
+   fails if Pillow or its license file is missing (the wheel's license file also contains the licenses of
+   the libraries Pillow itself bundles).
 """
 import importlib.metadata as md
 import os
@@ -50,9 +51,9 @@ def main():
     try:
         dist = md.distribution("pillow")
     except md.PackageNotFoundError:
-        dist = None
-        print("NOTE: Pillow is not installed, so it is not bundled; no Pillow license needed.")
-    if dist is not None:
+        print("ERROR: Pillow is not installed - it is a required part of the exe. Run: py -3 -m pip install pillow")
+        return 1
+    if True:
         n = 0
         for f in dist.files or []:
             low = str(f).lower()
@@ -65,7 +66,8 @@ def main():
                     done.append("%s  (Pillow %s)" % (name, dist.version))
                     n += 1
         if n == 0:
-            print("WARNING: Pillow is installed but its license file was not found - add it by hand to the licenses folder.")
+            print("ERROR: Pillow is installed but its license file was not found - add it by hand to the licenses folder.")
+            return 1
 
     print("License files in %s:" % dst)
     for d in done:
