@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 szabiz <szabiz@yahoo.com>
@@ -29,10 +30,11 @@ import sys
 import struct
 import queue
 import threading
+import time
 import argparse
 from collections import Counter
 
-__version__ = "1.1"
+__version__ = "2.0"
 
 MOD33 = 1 << 33
 HALF33 = 1 << 32
@@ -96,6 +98,19 @@ def tab_title():
 
 class AnalyzeCancelled(Exception):
     pass
+
+
+_STATUS_CB = [None]       # a felület állítja be a háttérszál indulásakor: üzenet -> állapotsor + napló
+
+
+def _say(hu, en=None):
+    """Rövid állapotüzenet a felületnek: mit csinál éppen a program (a nyelv szerint)."""
+    cb = _STATUS_CB[0]
+    if cb is not None:
+        try:
+            cb(L(hu, en if en is not None else hu))
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------ alapfüggvények --
@@ -276,7 +291,7 @@ def _parse_sps(raw):
                                 nxt = (last + r.se() + 256) % 256
                             last = nxt if nxt else last
         res.update(chroma=cf, sep=sep, bit_luma=bdl, bit_chroma=bdc)
-        r.ue()
+        res["log2_fn"] = r.ue() + 4          # a frame_num hossza bitekben (a szeletfejléc ellenőrzéséhez)
         poc = r.ue()
         res["poc_type"] = poc
         if poc == 0:
@@ -1798,6 +1813,8 @@ def _avi_report(path, rep, size, progress, cancel):
 def _basic_report(path, core, rep, size, progress, cancel):
     """Nem TS fájl: szerkezeti ellenőrzés (MP4 / MKV / MPG / VOB: joiner, AVI: saját), különben az ffprobe-adatok."""
     kind = _sniff(path)
+    _say("Konténer szerkezete (%s): fejlécek, indexek, sávleírás, csomagok…" % (kind or "ismeretlen"),
+         "Container structure (%s): headers, indexes, track description, packets…" % (kind or "unknown"))
     if kind == "avi":
         return _avi_report(path, rep, size, progress, cancel)
     jm = _joiner(core) if kind in ("mp4", "mkv", "mpg", "vob") else None
@@ -1856,6 +1873,16 @@ _TIMING_WORDS = ("timestamp", "dts", "pts", "monoton")
 _EXT_GROUP_ERR = 5          # ennyi azonos típusú dekódolási hibától E, alatta W
 
 
+# Az ffmpeg tájékoztató üzenetei, amelyek nem a fájl hibái (az újabb ffmpeg a kimeneti folyam metaadatairól szól,
+# ha a forrás folyamában statisztikai címke van, pl. a YouTube webm DURATION / BPS címkéi).
+_EXT_NOTICES = ("discarding stream metadata", "-keep_metadata", "keep_metadata")
+
+
+def _is_ext_notice(line):
+    t = (line or "").lower()
+    return any(w in t for w in _EXT_NOTICES)
+
+
 def _ext_norm(msg):
     """Hibasor normalizálása a csoportosításhoz: címek, számok és a komponens-prefix egységesítése."""
     import re
@@ -1911,7 +1938,7 @@ def _ext_decode(path, ff, dur, progress, cancel):
     """Teljes dekódolás ffmpeg-gel, kimenet nélkül (-f null). Visszatér: (képkockák, kód, hibasorok) vagy None."""
     import subprocess
     import tempfile
-    cmd = [ff, "-hide_banner", "-nostdin", "-v", "warning", "-nostats",
+    cmd = [ff, "-hide_banner", "-nostdin", "-v", "warning", "-nostats", "-err_detect", "crccheck",
            "-progress", "pipe:1", "-i", path,
            "-map", "0:v:0?", "-map", "0:a:0?", "-f", "null", "-"]
     errf = tempfile.TemporaryFile()
@@ -1943,7 +1970,7 @@ def _ext_decode(path, ff, dur, progress, cancel):
             p.wait()
         p.stdout.close()
         errf.close()
-    lines = [x.strip() for x in text.splitlines() if x.strip()]
+    lines = [x.strip() for x in text.splitlines() if x.strip() and not _is_ext_notice(x)]
     return frames, rc, lines
 
 
@@ -1953,7 +1980,7 @@ def _ext_decode_section(path, ff, dur, s, rep, progress, cancel):
         s.add(L("Dekódolás", "Decoding"), L("az ffmpeg nem indult el", "ffmpeg did not start"), "W")
         rep.problem("W", L("Az ffmpeg nem indult el, a dekódolás nem futott le.",
                            "ffmpeg did not start; decoding was not run."))
-        return
+        return []
     frames, rc, lines = res
     lines = [x for x in lines if not x.startswith("Last message repeated")]   # ismétlés, nem új hiba
     norm = Counter(_ext_norm(x) for x in lines)
@@ -1994,10 +2021,13 @@ def _ext_decode_section(path, ff, dur, s, rep, progress, cancel):
                                 "More error types exist (see the summary row)."))
     if rc == 0 and dec_n == 0 and tim_n == 0:
         s.add(L("Dekódolás eredménye", "Decoding result"), L("hibátlan", "clean"), "OK")
+    return lines
 
 
 def _ext_timing_section(path, fp, s, rep, cancel):
     import statistics
+    _say("ffprobe: a videócsomagok DTS-időzítésének ellenőrzése…",
+         "ffprobe: checking the DTS timing of the video packets…")
     rc, out = _ext_run([fp, "-v", "error", "-select_streams", "v:0", "-show_entries",
                         "packet=dts_time,duration_time", "-of", "csv=p=0", path], cancel)
     rows = []
@@ -2045,6 +2075,519 @@ def _ext_timing_section(path, fp, s, rep, cancel):
         s.add(L("Időzítés", "Timing"), L("rendben", "OK"), "OK")
 
 
+# ---------------------------------------------- hang: a hiba pontos helye és oka ----
+# A dekódolási hibaüzenetben nincs időpont, és az ffmpeg dekóder-szála a szűrőtől független,
+# ezért az üzenetek sorrendjéből nem lehet helyet számolni. A hibás csomag viszont kimaradást hagy
+# a dekódolt hangkeretek idővonalán: ezt keressük meg (ffmpeg -af ashowinfo, egész mintaszámmal),
+# majd a hézagnál lévő csomagot az ffprobe adja ki (méret, fájlpozíció, tartalom), és az Opus
+# csomagot a nyilvános RFC 6716 (3. fejezet) szabálya szerint szerkezetileg ellenőrizzük.
+
+_AUDIO_FAULT_CAP = 300     # ennyi hibás csomagig keressük meg a pontos helyet (a parancssor hossza miatt is)
+_AUDIO_ERR_WORDS = ("opus", "aac", "mp3", "mpga", "mp2", "mpeg audio", "ac3", "ac-3", "eac3", "dca", "dts",
+                    "vorbis", "flac", "truehd", "mlp", "alac", "pcm", "audio", "sbr", "channel element",
+                    "backstep", "overread", "frame sync", "big_values", "header missing", "wma", "amr")
+_VIDEO_ERR_WORDS = ("h264", "hevc", "vp8", "vp9", "av1", "mpeg2video", "mpeg4", "nal", "slice", "cabac",
+                    "sps", "pps", "mb ", "decode_slice", "concealing", "reference picture", "ref frame")
+
+
+def _is_audio_err(line):
+    t = (line or "").lower()
+    if "last message repeated" in t or not t or _is_ext_notice(line):
+        return False
+    if any(w in t for w in _VIDEO_ERR_WORDS) and not any(w in t for w in ("opus", "aac", "mp3", "audio")):
+        return False
+    return any(w in t for w in _AUDIO_ERR_WORDS)
+
+
+_AUDIO_ERR_HELP = (
+    (r"error parsing opus packet header",
+     "Az Opus csomag fejléce érvénytelen (a TOC bájt vagy a keretek hossza nem szabályos): a dekóder ezt a "
+     "csomagot kihagyja, ott kb. egy csomagnyi (általában 20 ms) hang hiányzik.",
+     "The Opus packet header is invalid (the TOC byte or the frame lengths are not valid): the decoder skips "
+     "this packet, so about one packet (usually 20 ms) of audio is missing there."),
+    (r"invalid data found",
+     "A hangcsomag adata sérült vagy hiányos; a dekóder kihagyta.",
+     "The audio packet data is damaged or incomplete; the decoder skipped it."),
+    (r"channel element|number of bands|sbr|aac|ms_present|sample rate index",
+     "AAC-hiba: a keret belső szerkezete sérült (csatornaelem / sávszám / SBR); a keret kimarad vagy elnémul.",
+     "AAC error: the frame's internal structure is damaged (channel element / band count / SBR); the frame is dropped or muted."),
+    (r"invalid new backstep|overread|big_values|header missing|invalid block type|mp3",
+     "MP3 / MPEG hang: sérült keret (hibás fejléc vagy adatméret); a dekóder átugorja.",
+     "MP3 / MPEG audio: damaged frame (bad header or data size); the decoder skips it."),
+    (r"frame sync|crc mismatch|ac-?3|e-?ac-?3",
+     "AC-3 / E-AC-3: a keret szinkronja vagy CRC-je hibás; a keret kimarad.",
+     "AC-3 / E-AC-3: the frame sync or CRC is wrong; the frame is dropped."),
+)
+
+
+def _audio_err_help(text):
+    t = (text or "").lower()
+    for pat, hu, en in _AUDIO_ERR_HELP:
+        if re.search(pat, t):
+            return L(hu, en)
+    return ""
+
+
+def _opus_frame_ms(toc):
+    cfg = toc >> 3
+    if cfg < 12:
+        return (10, 20, 40, 60)[cfg & 3]
+    if cfg < 16:
+        return (10, 20)[cfg & 1]
+    return (2.5, 5, 10, 20)[cfg & 3]
+
+
+def _opus_check(b):
+    """Egy Opus csomag szerkezeti ellenőrzése (RFC 6716, 3. fejezet). Nem dekódol.
+    Visszatér: None, ha a szerkezet szabályos; különben az ok szövege."""
+    n = len(b)
+    if n == 0:
+        return L("üres (0 bájtos) csomag", "empty (0-byte) packet")
+    c = b[0] & 3
+    if c == 0:
+        if n - 1 > 1275:
+            return L("a keret hossza (%d bájt) meghaladja az 1275 bájtot" % (n - 1),
+                     "the frame length (%d bytes) exceeds 1275 bytes" % (n - 1))
+        return None
+    if c == 1:
+        if (n - 1) % 2:
+            return L("a TOC „2 azonos hosszú keretet” jelez, de az adat hossza (%d bájt) páratlan" % (n - 1),
+                     "the TOC says \"2 equal-sized frames\" but the data length (%d bytes) is odd" % (n - 1))
+        if (n - 1) // 2 > 1275:
+            return L("a keretek hossza meghaladja az 1275 bájtot", "the frame length exceeds 1275 bytes")
+        return None
+    if c == 2:
+        if n < 2:
+            return L("a csomag túl rövid a keretmérethez", "the packet is too short for the frame length field")
+        ln, hdr = b[1], 2
+        if ln >= 252:
+            if n < 3:
+                return L("a keretméret-mező csonka", "the frame length field is truncated")
+            ln, hdr = 4 * b[2] + b[1], 3
+        if hdr + ln > n:
+            return L("az első keret hossza (%d bájt) nagyobb, mint a csomag maradéka (%d bájt)" % (ln, n - hdr),
+                     "the first frame length (%d bytes) is larger than the rest of the packet (%d bytes)" % (ln, n - hdr))
+        if ln > 1275 or n - hdr - ln > 1275:
+            return L("a keret hossza meghaladja az 1275 bájtot", "a frame length exceeds 1275 bytes")
+        return None
+    if n < 2:
+        return L("a csomag túl rövid a keretszám-bájthoz", "the packet is too short for the frame-count byte")
+    fc, vbr, pad = b[1] & 0x3F, bool(b[1] & 0x80), bool(b[1] & 0x40)
+    if fc == 0:
+        return L("a keretek száma 0 (érvénytelen)", "the frame count is 0 (invalid)")
+    if fc * _opus_frame_ms(b[0]) > 120:
+        return L("a keretek együttes hossza meghaladja a 120 ms-ot (%d keret)" % fc,
+                 "the frames together exceed 120 ms (%d frames)" % fc)
+    p, padlen = 2, 0
+    if pad:
+        while True:
+            if p >= n:
+                return L("a kitöltés-hossz mező csonka", "the padding length field is truncated")
+            v = b[p]
+            p += 1
+            if v == 255:
+                padlen += 254
+            else:
+                padlen += v
+                break
+    if vbr:
+        lens = []
+        for _i in range(fc - 1):
+            if p >= n:
+                return L("a keretméret-mezők csonkák", "the frame length fields are truncated")
+            v = b[p]
+            p += 1
+            if v >= 252:
+                if p >= n:
+                    return L("a keretméret-mező csonka", "the frame length field is truncated")
+                v = 4 * b[p] + v
+                p += 1
+            lens.append(v)
+        rem = n - p - padlen - sum(lens)
+        if rem < 0:
+            return L("a keretek hossza (%d bájt) nagyobb, mint a csomag" % sum(lens),
+                     "the frame lengths (%d bytes) are larger than the packet" % sum(lens))
+        if any(x > 1275 for x in lens + [rem]):
+            return L("a keret hossza meghaladja az 1275 bájtot", "a frame length exceeds 1275 bytes")
+        return None
+    avail = n - p - padlen
+    if avail < 0:
+        return L("a kitöltés nagyobb, mint a csomag", "the padding is larger than the packet")
+    if avail % fc:
+        return L("a %d keret nem egyenlő hosszú (%d bájt nem osztható)" % (fc, avail),
+                 "the %d frames are not equal in size (%d bytes do not divide)" % (fc, avail))
+    if avail // fc > 1275:
+        return L("a keret hossza meghaladja az 1275 bájtot", "a frame length exceeds 1275 bytes")
+    return None
+
+
+def _ac3_check(b):
+    """Egy AC-3 / E-AC-3 csomag szerkezeti ellenőrzése (A/52): szinkronszó, fejléc, keretméret, CRC.
+    Matroska / MP4 csomagja egy (E-AC-3: egy vagy több) teljes keret. Nem dekódol.
+    Visszatér: None, ha rendben; különben az ok szövege."""
+    n = len(b)
+    if n < 8:
+        return L("a csomag túl rövid (%d bájt)" % n, "the packet is too short (%d bytes)" % n)
+    j, k = 0, 0
+    while j < n:
+        k += 1
+        if j + 8 > n:
+            return L("a(z) %d. keret csonka (a fejléc nem fér el)" % k, "frame %d is truncated (no room for the header)" % k)
+        if b[j] != 0x0B or b[j + 1] != 0x77:
+            return L("hiányzik a 0x0B77 szinkronszó a(z) %d. keret elején" % k,
+                     "the 0x0B77 sync word is missing at the start of frame %d" % k)
+        h = _ac3_hdr(b, j) or _eac3_hdr(b, j)
+        if h is None:
+            return L("érvénytelen keretfejléc (mintavételi frekvencia / keretméret-kód / bsid), %d. keret" % k,
+                     "invalid frame header (sample rate / frame size code / bsid), frame %d" % k)
+        size = h["size"]
+        if size < 8 or j + size > n:
+            return L("a(z) %d. keret mérete (%d bájt) nagyobb, mint a csomag maradéka (%d bájt): csonka keret"
+                     % (k, size, n - j),
+                     "frame %d size (%d bytes) exceeds the rest of the packet (%d bytes): truncated frame"
+                     % (k, size, n - j))
+        if not _ac3_crc_ok(b[j:j + size]):
+            return L("CRC-hiba a(z) %d. keretben: a keret tartalma sérült" % k,
+                     "CRC error in frame %d: the frame content is damaged" % k)
+        j += size
+        if h["codec"] == "ac3" and j != n:
+            return L("az AC-3 keret mérete (%d bájt) nem egyezik a csomag méretével (%d bájt)" % (size, n),
+                     "the AC-3 frame size (%d bytes) does not match the packet size (%d bytes)" % (size, n))
+    return None
+
+
+def _audio_packet_check(codec, data):
+    """Hangcsomag szerkezeti ellenőrzése a kodek szerint (Opus, AC-3, E-AC-3). None = rendben / nem vizsgálható."""
+    if not data:
+        return None
+    if codec == "opus":
+        return _opus_check(data)
+    if codec in ("ac3", "eac3"):
+        return _ac3_check(data)
+    return None
+
+
+def _opus_toc_text(toc):
+    cfg = toc >> 3
+    mode = "SILK" if cfg < 12 else ("Hybrid" if cfg < 16 else "CELT")
+    code = toc & 3
+    cn = (L("1 keret", "1 frame"), L("2 azonos keret", "2 equal frames"),
+          L("2 eltérő keret", "2 different frames"), L("tetszőleges számú keret", "arbitrary frame count"))[code]
+    return "0x%02x (%s %s ms, code %d: %s)" % (toc, mode, ("%g" % _opus_frame_ms(toc)), code, cn)
+
+
+def _probe_data_bytes(txt):
+    """Az ffprobe -show_data hexdump-jából bájtok."""
+    hx = "".join(re.findall(r"^[0-9a-fA-F]{8}:((?: [0-9a-fA-F]{2,4})+)", txt or "", re.M)).replace(" ", "")
+    try:
+        return bytes.fromhex(hx) if len(hx) % 2 == 0 else b""
+    except ValueError:
+        return b""
+
+
+def _ext_audio_packets(fp, path, t0, cancel):
+    """A t0 körüli hangcsomagok (konténer-idő): [{pts, size, pos, data}, ...] időrendben.
+    A -fflags +noparse a nyers csomagot adja: a parserrel az ffprobe sérült csomagnál elcsúsztatja a listát."""
+    import json
+    start = max(0.0, t0 - 1.0)
+    # a vég ABSZOLÚT idő: a "%+X" forma az ffprobe tényleges ugrási pontjától (a klaszter elejétől) számolna
+    rc, out = _ext_run([fp, "-v", "error", "-fflags", "+noparse", "-select_streams", "a:0", "-read_intervals",
+                        "%.3f%%%.3f" % (start, t0 + 0.5), "-show_packets", "-show_data",
+                        "-of", "json", path], cancel, timeout=180)
+    if rc != 0:
+        return []
+    try:
+        pk = json.loads(out).get("packets", [])
+    except ValueError:
+        return []
+    res = []
+    for p in pk:
+        t = _ext_f(p.get("pts_time"))
+        if t is None or t < t0 - 0.2 or t > t0 + 0.2:
+            continue
+        try:
+            size = int(p.get("size"))
+        except (TypeError, ValueError):
+            size = -1
+        try:
+            pos = int(p.get("pos"))
+        except (TypeError, ValueError):
+            pos = None
+        res.append({"pts": t, "size": size, "pos": pos, "data": _probe_data_bytes(p.get("data"))})
+    return sorted(res, key=lambda x: x["pts"])
+
+
+def _audio_pick_suspect(pkts, t0, codec):
+    """A hézag körüli csomagok közül a hibásat választja: (csomag, ok-szöveg vagy "", biztos-e).
+    A dekóder az időbélyeget egy csomaggal később is kiadhatja, ezért a hézag előtti ~3 csomagot nézzük."""
+    near = [p for p in pkts if t0 - 0.07 <= p["pts"] <= t0 + 0.012]
+    bad = []
+    for p in near:
+        if p["size"] == 0:
+            bad.append((p, L("üres (0 bájtos) csomag", "empty (0-byte) packet")))
+        elif p["data"]:
+            r = _audio_packet_check(codec, p["data"])
+            if r:
+                bad.append((p, r))
+    if bad:
+        p, why = min(bad, key=lambda x: abs(x[0]["pts"] - t0))
+        return p, why, True
+    if not near:
+        return None, "", False
+    return min(near, key=lambda x: abs(x["pts"] - t0)), "", False
+
+
+def _audio_scan_faults(path, ff, fp, codec, cancel, progress):
+    """AC-3 / E-AC-3: minden csomag szerkezeti ellenőrzése (szinkron, fejléc, méret, CRC).
+    A CRC-hibás keretet az ffmpeg jelzi, de ki is adja, ezért az idővonal hézagából nem derül ki a helye.
+    Az ffprobe csomaglistája (idő, méret, pozíció) adja a határokat, az ffmpeg -c copy pedig a nyers
+    folyamot (csomagok változatlanul egymás után); így a csomag sorszáma pontosan megfeleltethető.
+    Visszatér: [{pts, pos, size, why}, ...] (legfeljebb _AUDIO_FAULT_CAP) vagy None, ha az egyeztetés nem sikerült."""
+    import subprocess
+    import tempfile
+    rc, out = _ext_run([fp, "-v", "error", "-fflags", "+noparse", "-select_streams", "a:0", "-show_entries",
+                        "packet=pts_time,size,pos", "-of", "csv=p=0", path], cancel, timeout=900)
+    if rc != 0:
+        return None
+    pk = []
+    for ln in out.splitlines():
+        a = ln.strip().split(",")
+        if len(a) >= 2 and a[1].isdigit() and _ext_f(a[0]) is not None:
+            pk.append((_ext_f(a[0]), int(a[1]), int(a[2]) if len(a) > 2 and a[2].isdigit() else None))
+    if not pk:
+        return None
+    fmt = "eac3" if codec == "eac3" else "ac3"
+    fd, tmp = tempfile.mkstemp(prefix="lvt_aud_", suffix="." + fmt)
+    os.close(fd)
+    faults = []
+    try:
+        rc, _o = _ext_run([ff, "-v", "error", "-y", "-nostdin", "-fflags", "+noparse", "-i", path, "-map", "0:a:0",
+                           "-c", "copy", "-f", fmt, tmp], cancel, timeout=3600)
+        if rc != 0 or os.path.getsize(tmp) != sum(x[1] for x in pk):
+            return None                       # a nyers folyam nem egyezik a csomaglistával: nem megbízható
+        with open(tmp, "rb") as f:
+            for i, (t, size, pos) in enumerate(pk):
+                if cancel is not None and cancel.is_set():
+                    raise AnalyzeCancelled()
+                data = f.read(size)
+                why = _ac3_check(data)
+                if why and len(faults) < _AUDIO_FAULT_CAP:
+                    faults.append({"pts": t, "pos": pos, "size": size, "why": why, "data": data[:8]})
+                if i % 2000 == 0:
+                    progress(i / len(pk))
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    progress(1.0)
+    return faults
+
+
+def _ext_audio_locate(path, ff, fp, dur, s, rep, progress, cancel, err_lines):
+    """A hangdekódolási hibák pontos helye és oka. A hibás csomag helyén kimaradás keletkezik a dekódolt
+    hang idővonalán; ezt keressük meg, majd a hézagnál lévő csomagot megvizsgáljuk."""
+    import subprocess
+    ashow = re.compile(r"ashowinfo.*?\bn:(\d+)\s+pts:(-?\d+)\s+pts_time:\S+.*?\brate:(\d+)\s+nb_samples:(\d+)")
+    rep_re = re.compile(r"last message repeated (\d+) times", re.I)
+    codec, shift = "", 0.0
+    if fp:
+        try:
+            rc, out = _ext_run([fp, "-v", "error", "-show_entries", "stream=codec_name:format=start_time",
+                                "-select_streams", "a:0", "-of", "default=nw=1", path], cancel, timeout=120)
+            for ln in out.splitlines():
+                k, _, v = ln.strip().partition("=")
+                if k == "codec_name":
+                    codec = v.strip().lower()
+                elif k == "start_time" and _ext_f(v) is not None:
+                    shift = -_ext_f(v)          # az ffmpeg ennyivel tolja el a kimeneti időbélyegeket
+        except AnalyzeCancelled:
+            raise
+        except Exception:
+            pass
+    _say("Hang: a dekódolt hangkeretek idővonalának vizsgálata (hiányzó darabok keresése)…",
+         "Audio: examining the timeline of the decoded audio frames (looking for missing pieces)…")
+    cmd = [ff, "-hide_banner", "-nostdin", "-v", "info", "-nostats", "-copyts", "-err_detect", "crccheck", "-i", path,
+           "-map", "0:a:0", "-vn", "-af", "ashowinfo", "-f", "null", "-"]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                             text=True, encoding="utf-8", errors="replace", **_hidden_kwargs())
+    except OSError:
+        return
+    gaps, msgs = [], []          # gaps: (kezdet mp, ugrás mp, keret sorszám)
+    prev_end, rate_seen, nfr, last_rep = None, 0, 0, 0
+    in_out = False
+    try:
+        progress(0.0)
+        for raw in p.stderr:
+            if cancel is not None and cancel.is_set():
+                p.kill()
+                p.wait()
+                raise AnalyzeCancelled()
+            m = ashow.search(raw)
+            if m:
+                pts, rate, nb = int(m.group(2)), int(m.group(3)), int(m.group(4))
+                if rate <= 0:
+                    continue
+                rate_seen = rate
+                if prev_end is not None:
+                    jump = pts - prev_end
+                    if abs(jump) > max(1, int(0.003 * rate)):
+                        gaps.append((prev_end / rate, jump / rate, nfr))
+                prev_end = pts + nb
+                nfr += 1
+                if dur > 0 and nfr % 400 == 0:
+                    progress(min(1.0, max(0.0, pts / rate) / dur))
+                continue
+            if "ashowinfo" in raw:          # keretenkénti mellékinformáció (pl. AC-3 side data), nem hibaüzenet
+                continue
+            t = raw.strip()
+            if t.startswith("Output #0"):
+                in_out = True
+                continue
+            mr = rep_re.search(t)
+            if mr:
+                last_rep += int(mr.group(1))
+                continue
+            if in_out and t.startswith("[") and len(msgs) < 500:
+                msgs.append(t)
+        p.wait()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        try:
+            p.stderr.close()
+        except Exception:
+            pass
+    progress(1.0)
+    errs = [x for x in msgs if _is_audio_err(x) and not x.startswith("[out#") and "muxing overhead" not in x]
+    n_err = len(errs) + last_rep
+    sec = L("Hang: a hibák helye és oka", "Audio: where and why the errors are")
+    s2 = rep.sec(sec)
+    s2.add(L("Hangdekódolási hibaüzenet", "Audio decoding messages"), str(n_err), "W" if n_err else None)
+    s2.add(L("Kimaradás a dekódolt hangban", "Gaps in the decoded audio"), str(len(gaps)), "W" if gaps else "OK")
+    if errs:
+        hlp = _audio_err_help(errs[0])
+        if hlp:
+            s2.add(L("Mit jelent", "What it means"), hlp, None)
+    scan = []
+    if codec in ("ac3", "eac3") and fp and (n_err or gaps):
+        _say("Hang: az AC-3 / E-AC-3 csomagok szerkezeti ellenőrzése (szinkron, fejléc, méret, CRC)…",
+             "Audio: structural check of the AC-3 / E-AC-3 packets (sync, header, size, CRC)…")
+        try:
+            scan = _audio_scan_faults(path, ff, fp, codec, cancel, progress) or []
+        except AnalyzeCancelled:
+            raise
+        except Exception:
+            scan = []
+    if not gaps and not scan:
+        if n_err:
+            s2.add(L("Hely", "Location"),
+                   L("nem határozható meg: a dekóder nem hagyott kimaradást az idővonalon (a hibás részt pótolta)",
+                     "cannot be determined: the decoder left no gap on the timeline (it concealed the damaged part)"), "W")
+            rep.problem("W", L("Hang: %d dekódolási hiba, de a pontos hely nem állapítható meg (nincs kimaradás az idővonalon)."
+                               % n_err,
+                               "Audio: %d decoding error(s), but the exact place cannot be found (no gap on the timeline)." % n_err))
+        return
+    total = sum(abs(j) for _, j, _ in gaps)
+    if gaps:
+        s2.add(L("Kimaradt hang összesen", "Total audio missing"), "%d ms" % round(total * 1000), "W")
+    shown = 0
+    faults = []                  # a megerősített hibás csomagok: a javítás ezeket hagyja ki
+    for gi, (t0, jump, idx) in enumerate(gaps[:_AUDIO_FAULT_CAP]):
+        _say("Hang: a hibás csomag azonosítása a(z) %d. hézagnál (%d / %d, %s)…" % (gi + 1, gi + 1, min(len(gaps), _AUDIO_FAULT_CAP), _fmt_t(t0)),
+             "Audio: identifying the faulty packet at gap %d (%d / %d, %s)…" % (gi + 1, gi + 1, min(len(gaps), _AUDIO_FAULT_CAP), _fmt_t(t0)))
+        show = shown < 10
+        pk, why, sure = None, "", False
+        if fp:
+            try:
+                pk, why, sure = _audio_pick_suspect(_ext_audio_packets(fp, path, t0, cancel), t0, codec)
+            except AnalyzeCancelled:
+                raise
+            except Exception:
+                pk, why, sure = None, "", False
+        if sure and pk:
+            faults.append({"pts": pk["pts"], "pos": pk["pos"], "size": pk["size"], "why": why})
+        if not show:
+            continue
+        shown += 1
+        disp = t0                  # a konténer időbélyege (amit a lejátszó és az mkvinfo is mutat)
+        kind = (L("%d ms hang hiányzik" % round(jump * 1000), "%d ms of audio missing" % round(jump * 1000)) if jump > 0
+                else L("%d ms átfedés" % round(-jump * 1000), "%d ms overlap" % round(-jump * 1000)))
+        txt = "%s (%.3f s) – %s" % (_fmt_t(disp), disp, kind)
+        if pk:
+            if sure:
+                txt = "%s (%.3f s) – %s" % (_fmt_t(pk["pts"]), pk["pts"], kind)
+            d = L("hibás csomag: %d bájt" % pk["size"], "faulty packet: %d bytes" % pk["size"]) if sure else \
+                L("legközelebbi csomag: %d bájt" % pk["size"], "nearest packet: %d bytes" % pk["size"])
+            if pk["pos"] is not None:
+                d += L(", fájlpozíció %d (0x%X)" % (pk["pos"], pk["pos"]),
+                       ", file offset %d (0x%X)" % (pk["pos"], pk["pos"]))
+            if codec == "opus" and pk["data"]:
+                d += ", TOC " + _opus_toc_text(pk["data"][0])
+            elif codec in ("ac3", "eac3") and pk["data"][:2] == b"\x0b\x77":
+                hh = _ac3_hdr(pk["data"], 0) or _eac3_hdr(pk["data"], 0)
+                if hh:
+                    d += ", %s %d Hz %s" % ("E-AC-3" if hh["codec"] == "eac3" else "AC-3", hh["fs"], hh["ch"])
+            if sure:
+                txt += " – " + d + " – " + L("ok: ", "cause: ") + why
+            else:
+                txt += " – " + d + " – " + (
+                    L("a csomag szerkezete szabályos; a dekóder mégis elutasított egy csomagot (belső adathiba "
+                      "vagy a szomszédos csomagok közötti hiba)",
+                      "the packet structure is valid, yet the decoder rejected a packet (internal data error "
+                      "or a fault between neighbouring packets)") if codec in ("opus", "ac3", "eac3") else
+                    L("a hiba oka az ffmpeg üzenetéből olvasható ki (fent: „Mit jelent”)",
+                      "see the ffmpeg message for the cause (\"What it means\" above)"))
+        else:
+            txt += L(" – a csomag adatai nem olvashatók (ffprobe hiányzik vagy nem találta)",
+                     " – packet data unavailable (ffprobe missing or packet not found)")
+        s2.add(L("Hang hiba #%d" % shown, "Audio error #%d" % shown), txt, "W")
+        rep.problem("W", L("Hang: ", "Audio: ") + txt)
+    gap_shown = shown
+    for sf in scan:          # a dekóder által jelzett, de ki nem hagyott (pl. CRC-hibás) keretek
+        if any(abs(f["pts"] - sf["pts"]) < 0.004 for f in faults):
+            continue
+        faults.append({"pts": sf["pts"], "pos": sf["pos"], "size": sf["size"], "why": sf["why"]})
+        if shown < 10:
+            shown += 1
+            hh = _ac3_hdr(sf["data"], 0) or _eac3_hdr(sf["data"], 0) if sf.get("data", b"")[:2] == b"\x0b\x77" else None
+            d = L("hibás csomag: %d bájt" % sf["size"], "faulty packet: %d bytes" % sf["size"])
+            if sf["pos"] is not None:
+                d += L(", fájlpozíció %d (0x%X)" % (sf["pos"], sf["pos"]), ", file offset %d (0x%X)" % (sf["pos"], sf["pos"]))
+            if hh:
+                d += ", %s %d Hz %s" % ("E-AC-3" if hh["codec"] == "eac3" else "AC-3", hh["fs"], hh["ch"])
+            txt = "%s (%.3f s) – %s – %s – %s%s" % (
+                _fmt_t(sf["pts"]), sf["pts"],
+                L("a dekóder jelezte, de a keretet nem hagyta ki", "the decoder reported it but did not drop the frame"),
+                d, L("ok: ", "cause: "), sf["why"])
+            s2.add(L("Hang hiba #%d" % shown, "Audio error #%d" % shown), txt, "W")
+            rep.problem("W", L("Hang: ", "Audio: ") + txt)
+    faults.sort(key=lambda f: f["pts"])
+    faults = faults[:_AUDIO_FAULT_CAP]
+    rep.audio_faults = faults
+    rep.audio_codec = codec
+    rep.audio_shift = shift
+    if faults:
+        s2.add(L("Hibás hangcsomag (javítható)", "Faulty audio packets (repairable)"), str(len(faults)), "W")
+        rep.problem("W", L("Hang: %d hibás hangcsomag; a Javítás / az FFmpeg-újracsomagolás veszteségmentesen "
+                           "kihagyja őket (a többi hang bitre pontosan változatlan marad)."
+                           % len(faults),
+                           "Audio: %d faulty audio packet(s); Repair / FFmpeg remux drops them losslessly "
+                           "(all other audio stays bit-identical)." % len(faults)))
+    if len(gaps) > gap_shown:
+        s2.add(L("További kimaradások", "More gaps"), str(len(gaps) - gap_shown), "W")
+        rep.problem("W", L("Hang: további %d kimaradás is van (az első %d fent)." % (len(gaps) - gap_shown, gap_shown),
+                           "Audio: %d more gaps exist (the first %d are listed above)." % (len(gaps) - gap_shown, gap_shown)))
+    rep.notes.append(L("A hang hibahelyét a dekódolt hangkeretek idővonalának hézagából (ffmpeg) és a csomag adatából "
+                       "(ffprobe) határozza meg; az Opus csomagot az RFC 6716 szabálya szerint szerkezetileg ellenőrzi, "
+                       "hangot nem dekódol. Az időpont a konténer időbélyege (a lejátszóban látott idő).",
+                       "The audio error place comes from gaps in the decoded audio timeline (ffmpeg) and the packet data "
+                       "(ffprobe); Opus packets are checked structurally per RFC 6716, no audio is decoded. The time is "
+                       "the container timestamp (the time shown in the player)."))
+
+
 def _external_stage(path, rep, core, ff, progress, cancel):
     """Külső ellenőrzés: ffmpeg-dekódolás (hibák, képkockák) és ffprobe DTS-időzítés. progress: 0..1."""
     fp = ffprobe_path_guess(core)
@@ -2054,10 +2597,23 @@ def _external_stage(path, rep, core, ff, progress, cancel):
                        "a saját kód nem dekódol. A képminőséget nem értékeli.",
                        "Decoding and DTS timing are done by the external ffmpeg / ffprobe programs; "
                        "the built-in code does not decode."))
+    _say("ffprobe: a fájl hosszának lekérdezése…", "ffprobe: querying the file duration…")
     dur = _ext_duration(fp, path, cancel) if fp else 0.0
     progress(0.0)
-    _ext_decode_section(path, ff, dur, s, rep, progress, cancel)
+    _say("ffmpeg: a teljes fájl dekódolása (képkockák és dekódolási hibák keresése) – ez a leghosszabb lépés…",
+         "ffmpeg: decoding the whole file (looking for frames and decoding errors) – the longest step…")
+    dec_lines = _ext_decode_section(path, ff, dur, s, rep, progress, cancel)
     progress(1.0)
+    if dec_lines and any(_is_audio_err(x) for x in dec_lines):
+        _say("Hangdekódolási hiba található: a hiba pontos helyének és okának meghatározása…",
+             "An audio decoding error was found: locating the exact place and cause…")
+        try:
+            _ext_audio_locate(path, ff, fp, dur, s, rep, progress, cancel, dec_lines)
+        except AnalyzeCancelled:
+            raise
+        except Exception as e:      # a helymeghatározás hibája ne rontsa el a jelentést
+            s.add(L("Hang hiba helye", "Audio error location"),
+                  L("nem sikerült meghatározni: %s" % e, "could not be determined: %s" % e), "W")
     if fp:
         _ext_timing_section(path, fp, s, rep, cancel)
     else:
@@ -2262,6 +2818,9 @@ def suggest_repair(rep, path=""):
         if "AC-3" in t or "hangrés" in t or "audio gap" in t.lower() or "drift" in t.lower() or "csúszás" in t:
             flag("audio", "Hangrés / csúszás / sérült hangkeret → hangkiegyenlítés (a hang újrakódolódik).",
                  "Audio gaps / drift / damaged frames → audio resync (the audio is re-encoded).", **{"async": True})
+        if t.startswith(("Hang: ", "Audio: ")) and ("hibás hangcsomag" in t or "faulty audio packet" in t):
+            flag("dropaudio", "Hibás hangcsomagok → a javítás veszteségmentesen kihagyja őket.",
+                 "Faulty audio packets → the repair drops them losslessly.")
         if lvl == "E" and "GOP" in t:
             flag("gop", "Nagyon hosszú GOP → rövid GOP (a videó újrakódolódik).",
                  "Very long GOP → short GOP (the video is re-encoded).", shortgop=True)
@@ -2358,6 +2917,11 @@ def _build_repair_cmd(ff, src, out, kind, o, cont, info, av_ms):
             a_copy = True
     if a_copy:
         cmd += ["-c:a", "copy"]
+        dropa = _drop_audio_args(o.get("drop_audio"), o.get("drop_shift") or 0.0)
+        if dropa:
+            cmd += dropa
+            notes.append(L("%d hibás hangcsomag kihagyva (veszteségmentesen)." % len(o.get("drop_audio") or []),
+                           "%d faulty audio packet(s) dropped (lossless)." % len(o.get("drop_audio") or [])))
     else:
         ac = choice if choice not in ("auto", "copy") else spec["ac"]
         if ac not in _AC_OK.get(cont, ()):
@@ -2432,9 +2996,15 @@ def repair_verified(src, dst, ff, fp, progress=None, cancel=None, opts=None, av_
     ext = _REPAIR_CONT[cont]["ext"]
     mode = o.get("mode") if o.get("mode") in ("auto", "copy", "reencode") else "auto"
     log = {"src": src, "dst": dst, "steps": [], "clean": False, "method": None, "verify": None, "container": cont}
-    log["steps"].append(("beallitasok", dict(container=cont, mode=mode,
+    log["steps"].append(("beallitasok", dict(container=cont, mode=mode, hibas_hangcsomag=len(o.get("drop_audio") or []),
                                              **{k: o.get(k) for k in _TECH_KEYS + ("vcodec", "crf", "preset",
                                                                                    "acodec", "abitrate")})))
+    if o.get("drop_audio"):
+        _say("Hibás hangcsomagok kihagyásának próbája (melyik időtengelyen pontos)…",
+             "Testing the dropping of faulty audio packets (which timeline is exact)…")
+        o["drop_shift"] = _pick_drop_shift(src, ff, o["drop_audio"], o.get("drop_shift") or 0.0, cancel)
+        if o["drop_shift"] is None:        # az ffmpeg magától is kihagyja a hibás csomagokat
+            o["drop_audio"], o["drop_shift"] = None, 0.0
     info = _probe_src(fp, src, cancel)
     tmpdir = tempfile.mkdtemp(prefix="lvt_fix_", dir=os.path.dirname(os.path.abspath(dst)))
     try:
@@ -2445,6 +3015,7 @@ def repair_verified(src, dst, ff, fp, progress=None, cancel=None, opts=None, av_
             log["steps"].append(("bajtszintu TS-javitas", {k: v for k, v in r.items() if k != "first_events"}))
             work_src = t0
         progress(0.1)
+        _say("Javítás: a forrás hosszának lekérdezése…", "Repair: querying the source duration…")
         dur = _ext_duration(fp, work_src, cancel) if fp else 0.0
 
         force_enc = bool(o.get("cfr") or o.get("shortgop"))
@@ -2461,6 +3032,10 @@ def repair_verified(src, dst, ff, fp, progress=None, cancel=None, opts=None, av_
             out = os.path.join(tmpdir, kind + ext)
             cmd, notes = _build_repair_cmd(ff, work_src, out, kind, o, cont, info, av_ms)
             title = "ffmpeg ujracsomagolas (video masolas)" if kind == "copy" else "ffmpeg ujrakodolas"
+            _say("Javítási kísérlet %d / %d: %s…" % (idx + 1, n, "újracsomagolás (a videó másolása, veszteségmentes)" if kind == "copy"
+                                                      else "újrakódolás (lassú, veszteséges)"),
+                 "Repair attempt %d / %d: %s…" % (idx + 1, n, "remux (video copy, lossless)" if kind == "copy"
+                                                  else "re-encode (slow, lossy)"))
             if cmd is None:
                 log["steps"].append((title + " - kihagyva", {"ok": "; ".join(notes)}))
                 continue
@@ -2469,6 +3044,8 @@ def repair_verified(src, dst, ff, fp, progress=None, cancel=None, opts=None, av_
                                          "rc": rc, "stderr": err[-400:]}))
             if rc != 0 or not os.path.isfile(out):
                 continue
+            _say("A javított fájl ellenőrzése: teljes dekódolás ffmpeg-gel…",
+                 "Verifying the repaired file: full decode with ffmpeg…")
             v = _ext_verify(out, ff, fp, cancel)
             log["steps"].append(("ellenorzes (%s)" % kind, v))
             progress(hi)
@@ -2494,6 +3071,8 @@ def analyze_file(path, core=None, progress=None, cancel=None):
     2) ha van ffmpeg (és nincs tiltva): külső dekódolás és időzítés-ellenőrzés: 60–100 %."""
     progress = progress or (lambda f: None)
     ff = ffmpeg_path_guess(core)
+    _say("Fájl megnyitása, formátum felismerése (a fejléc első 64 KB-ja)…",
+         "Opening the file, detecting the format (first 64 KB of the header)…")
     if ff is None:
         rep = _analyze_structural(path, core, progress, cancel)
         rep.notes.append(L("A képkockák dekódolása és a külső időzítés-ellenőrzés nem futott: nincs ffmpeg "
@@ -2521,6 +3100,10 @@ def _analyze_structural(path, core=None, progress=None, cancel=None):
     if det is None:
         return _basic_report(path, core, rep, size, progress, cancel)
     ps, H = det
+    _say("MPEG-TS szerkezet (saját kód): PAT/PMT, csomagszinkron, folytonossági számláló, PCR és időbélyegek – "
+         "a teljes fájl végigolvasása…",
+         "MPEG-TS structure (own code): PAT/PMT, packet sync, continuity counter, PCR and timestamps – "
+         "reading the whole file…")
     ts = TsDeep(path, size, ps, H)
     with open(path, "rb") as f:
         ok = ts.psi(f)
@@ -2659,6 +3242,836 @@ def repair_ts(src, dst, progress=None, cancel=None):
     return res
 
 
+# ======================================================================================
+# SÉRÜLT / FEJLÉC NÉLKÜLI FÁJL MENTÉSE (saját kód + ffmpeg)
+# ======================================================================================
+# A lépések sorrendben futnak, az első elfogadható eredmény nyer (minden lépés után ellenőrzés):
+#   1  közvetlen, hibatűrő újracsomagolás (ffmpeg)
+#   2  nagyobb elemzési ablak (ffmpeg -probesize / -analyzeduration)
+#   3  az elejéről lemaradt/sérült rész átugrása: konténer-aláírás keresése (EBML, ftyp, RIFF, TS, Ogg, fLaC, PS)
+#   4  kényszerített bemeneti formátum (-f …): nyers folyamok, fejléc nélküli TS / PS / H.264 / H.265
+#   5  Matroska-fejléc újraépítése (saját kód): Tracks / Info megkeresése vagy referencia-fájlból pótlása,
+#      a klaszterek érvényes blokkjainak újraírása
+#   6  MP4 / MOV a moov (index) nélkül (saját kód): a H.264 / H.265 videó visszanyerése az mdat-ból
+#      (a hang indexe nélkül a hangkeretek határai nem ismertek, ezért a hang ebben a lépésben nem nyerhető vissza)
+# Kizárólag a nyilvános EBML / Matroska, ISO BMFF (MP4) és H.264 / H.265 formátumleírás alapján írt saját kód;
+# idegen (pl. GPL-es javítóeszköz) kódot nem tartalmaz. A kodekekhez és az írásokhoz az ffmpeg fut a programon kívül.
+
+_SALV_MAXNAL = 32 * 1024 * 1024
+
+
+def _vint(n):
+    """EBML adathossz minimális hosszon."""
+    for ln in range(1, 9):
+        if n < (1 << (7 * ln)) - 1:
+            return (n | (1 << (7 * ln))).to_bytes(ln, "big")
+    raise ValueError("size")
+
+
+def _ebml_el(idb, payload):
+    return idb + _vint(len(payload)) + payload
+
+
+def _ebml_id_at(m, p, n):
+    if p >= n:
+        return None
+    b = m[p]
+    if b == 0:
+        return None
+    ln, mask = 1, 0x80
+    while not (b & mask):
+        ln += 1
+        mask >>= 1
+    if ln > 4 or p + ln > n:
+        return None
+    return int.from_bytes(m[p:p + ln], "big"), ln
+
+
+def _ebml_size_at(m, p, n):
+    """(adathossz, hossz); az ismeretlen méret -1."""
+    if p >= n:
+        return None
+    b = m[p]
+    if b == 0:
+        return None
+    ln, mask = 1, 0x80
+    while not (b & mask):
+        ln += 1
+        mask >>= 1
+    if p + ln > n:
+        return None
+    v = b & (mask - 1)
+    allones = v == mask - 1
+    for i in range(1, ln):
+        c = m[p + i]
+        v = (v << 8) | c
+        if c != 0xFF:
+            allones = False
+    return (-1 if allones else v), ln
+
+
+def _ebml_elem(m, p, n):
+    """(id, adat kezdete, adathossz, fejléchossz) vagy None."""
+    a = _ebml_id_at(m, p, n)
+    if not a:
+        return None
+    s = _ebml_size_at(m, p + a[1], n)
+    if not s:
+        return None
+    return a[0], p + a[1] + s[1], s[0], a[1] + s[1]
+
+
+_MKV_CLUSTER = b"\x1f\x43\xb6\x75"
+_MKV_TRACKS = b"\x16\x54\xae\x6b"
+_MKV_INFO = b"\x15\x49\xa9\x66"
+_MKV_CLUSTER_KIDS = (0xE7, 0xA3, 0xA0, 0xA7, 0xAB, 0xEC, 0xBF)
+
+
+def _mkv_parse_tracks(m, start, size, n):
+    """A Tracks elem ellenőrzése: {sávszám: (kodek-azonosító, típus)} vagy None."""
+    nums, p, end = {}, start, start + size
+    while p < end:
+        e = _ebml_elem(m, p, n)
+        if not e or e[2] < 0 or e[1] + e[2] > end:
+            return None
+        if e[0] == 0xAE:
+            q, qe, num, codec, tt = e[1], e[1] + e[2], None, None, None
+            while q < qe:
+                c = _ebml_elem(m, q, n)
+                if not c or c[2] < 0 or c[1] + c[2] > qe:
+                    return None
+                if c[0] == 0xD7:
+                    num = int.from_bytes(m[c[1]:c[1] + c[2]], "big")
+                elif c[0] == 0x86:
+                    codec = bytes(m[c[1]:c[1] + c[2]]).decode("latin-1")
+                elif c[0] == 0x83:
+                    tt = int.from_bytes(m[c[1]:c[1] + c[2]], "big")
+                q = c[1] + c[2]
+            if num is None or not codec:
+                return None
+            nums[num] = (codec, tt)
+        p = e[1] + e[2]
+    return nums or None
+
+
+def _mkv_find_tracks(m):
+    """A fájlban bárhol lévő Tracks elem megkeresése: (elem bájtjai, sávok) vagy None."""
+    n, pos = len(m), 0
+    while True:
+        i = m.find(_MKV_TRACKS, pos)
+        if i < 0:
+            return None
+        e = _ebml_elem(m, i, n)
+        if e and 0 < e[2] <= 4 * 1024 * 1024 and e[1] + e[2] <= n:
+            nums = _mkv_parse_tracks(m, e[1], e[2], n)
+            if nums:
+                return bytes(m[i:e[1] + e[2]]), nums
+        pos = i + 1
+
+
+def _mkv_find_timescale(m):
+    n, pos = len(m), 0
+    for _ in range(50):
+        i = m.find(_MKV_INFO, pos)
+        if i < 0:
+            return None
+        e = _ebml_elem(m, i, n)
+        if e and 0 < e[2] <= 65536 and e[1] + e[2] <= n:
+            q, end = e[1], e[1] + e[2]
+            while q < end:
+                c = _ebml_elem(m, q, n)
+                if not c or c[2] < 0 or c[1] + c[2] > end:
+                    break
+                if c[0] == 0x2AD7B1 and 1 <= c[2] <= 8:
+                    v = int.from_bytes(m[c[1]:c[1] + c[2]], "big")
+                    if 1000 <= v <= 1000000000:
+                        return v
+                q = c[1] + c[2]
+        pos = i + 1
+    return None
+
+
+def _mkv_blockgroup_ok(m, s, e, n, tracks):
+    q, ok = s, False
+    while q < e:
+        c = _ebml_elem(m, q, n)
+        if not c or c[2] < 0 or c[1] + c[2] > e:
+            return False
+        if c[0] == 0xA1:
+            t = _ebml_size_at(m, c[1], n)
+            if not t or t[0] not in tracks:
+                return False
+            ok = True
+        q = c[1] + c[2]
+    return ok
+
+
+def _mkv_read_cluster(m, p, n, tracks):
+    """A p-nél kezdődő klaszter érvényes gyermekei: (vég, [(kezdet, hossz)…], blokkok száma) vagy None.
+    A megadott méretet figyelmen kívül hagyja (sérült lehet): a gyermekeket sorban ellenőrzi, az első
+    érvénytelennél megáll. A Position / PrevSize elemeket elhagyja (az új fájlban nem érvényesek)."""
+    e = _ebml_elem(m, p, n)
+    if not e or e[0] != 0x1F43B675:
+        return None
+    q, kids, have_ts, blocks = e[1], [], False, 0
+    while q < n:
+        c = _ebml_elem(m, q, n)
+        if not c or c[0] not in _MKV_CLUSTER_KIDS or c[2] < 0:
+            break
+        end = c[1] + c[2]
+        if end > n:
+            break
+        cid = c[0]
+        if cid in (0xBF, 0xEC, 0xA7, 0xAB):      # CRC-32, Void, Position, PrevSize: az új fájlban nem érvényesek
+            q = end
+            continue
+        if cid == 0xE7:
+            if have_ts or c[2] < 1 or c[2] > 8:
+                break
+            have_ts = True
+            kids.append((q, end - q))
+        elif not have_ts:
+            break
+        elif cid == 0xA3:
+            t = _ebml_size_at(m, c[1], n)
+            if not t or t[0] not in tracks or c[2] < t[1] + 3:
+                break
+            kids.append((q, end - q))
+            blocks += 1
+        elif cid == 0xA0:
+            if not _mkv_blockgroup_ok(m, c[1], end, n, tracks):
+                break
+            kids.append((q, end - q))
+            blocks += 1
+        q = end
+    if not have_ts:
+        return None
+    return q, kids, blocks
+
+
+def salvage_mkv(src, dst, ref=None, progress=None, cancel=None):
+    """Sérült / fejléc nélküli Matroska (MKV / WebM) újraépítése új MKV-ba, a médiaadat bájtra pontos másolatával.
+    A Tracks és az Info elemet a fájlból keresi meg (bárhol), ennek hiányában a referencia-fájlból veszi.
+    Visszatér: dict(ok, clusters, blocks, skipped, tracks_from, msg)."""
+    import mmap
+    progress = progress or (lambda f: None)
+    res = {"ok": False, "clusters": 0, "blocks": 0, "skipped": 0, "tracks_from": "", "msg": ""}
+    if os.path.getsize(src) < 64:
+        res["msg"] = L("A fájl üres vagy túl kicsi.", "The file is empty or too small.")
+        return res
+    fm = open(src, "rb")
+    rm = open(ref, "rb") if ref and os.path.getsize(ref) > 64 else None
+    m = mmap.mmap(fm.fileno(), 0, access=mmap.ACCESS_READ)
+    r = mmap.mmap(rm.fileno(), 0, access=mmap.ACCESS_READ) if rm else None
+    try:
+        t = _mkv_find_tracks(m)
+        res["tracks_from"] = L("a fájlból", "from the file")
+        if not t and r is not None:
+            t = _mkv_find_tracks(r)
+            res["tracks_from"] = L("a referencia-fájlból", "from the reference file")
+        if not t:
+            res["msg"] = L("A sávleírás (Tracks) nem található a fájlban"
+                           + ("" if r is not None else "; adj meg ép referencia-felvételt (azonos eszközről / beállításokkal)."),
+                           "The track description (Tracks) was not found in the file"
+                           + ("" if r is not None else "; provide a healthy reference recording (same device / settings)."))
+            return res
+        tracks_blob, tracks = t
+        scale = _mkv_find_timescale(m) or (_mkv_find_timescale(r) if r is not None else None) or 1000000
+        n = len(m)
+        out = open(dst, "wb")
+        try:
+            ebml = _ebml_el(b"\x1a\x45\xdf\xa3",
+                            _ebml_el(b"\x42\x86", b"\x01") + _ebml_el(b"\x42\xf7", b"\x01")
+                            + _ebml_el(b"\x42\xf2", b"\x04") + _ebml_el(b"\x42\xf3", b"\x08")
+                            + _ebml_el(b"\x42\x82", b"matroska") + _ebml_el(b"\x42\x87", b"\x04")
+                            + _ebml_el(b"\x42\x85", b"\x02"))
+            info = _ebml_el(_MKV_INFO, _ebml_el(b"\x2a\xd7\xb1", scale.to_bytes(4, "big"))
+                            + _ebml_el(b"\x4d\x80", b"lvt-salvage") + _ebml_el(b"\x57\x41", b"lvt-salvage"))
+            out.write(ebml + b"\x18\x53\x80\x67" + b"\x01\xff\xff\xff\xff\xff\xff\xff" + info + tracks_blob)
+            pos, used = 0, 0
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise AnalyzeCancelled()
+                i = m.find(_MKV_CLUSTER, pos)
+                if i < 0:
+                    break
+                rc = _mkv_read_cluster(m, i, n, tracks)
+                if rc and rc[2] > 0:
+                    end, kids, blocks = rc
+                    payload = b"".join(m[s0:s0 + ln] for s0, ln in kids)
+                    out.write(_MKV_CLUSTER + b"\x01" + len(payload).to_bytes(7, "big") + payload)
+                    res["clusters"] += 1
+                    res["blocks"] += blocks
+                    used += end - i
+                    pos = end
+                else:
+                    pos = i + 1
+                if res["clusters"] % 20 == 0:
+                    progress(min(1.0, pos / n))
+        finally:
+            out.close()
+        res["skipped"] = max(0, n - used)
+        res["ok"] = res["blocks"] > 0
+        if not res["ok"]:
+            res["msg"] = L("Nem található érvényes klaszter / blokk.", "No valid cluster / block found.")
+    finally:
+        m.close()
+        fm.close()
+        if r is not None:
+            r.close()
+        if rm:
+            rm.close()
+    progress(1.0)
+    return res
+
+
+# ---- MP4 / MOV: videó visszanyerése index (moov) nélkül ---------------------------------
+
+def _h264_nal_ok(b0):
+    if b0 & 0x80:
+        return False
+    t, ri = b0 & 0x1F, (b0 >> 5) & 3
+    if t == 5:
+        return ri != 0
+    if t == 1:
+        return True
+    if t in (6, 9, 12):
+        return ri == 0
+    return t in (7, 8) and ri != 0
+
+
+def _hevc_nal_ok(b0, b1):
+    if b0 & 0x80:
+        return False
+    t = (b0 >> 1) & 0x3F
+    if (((b0 & 1) << 5) | (b1 >> 3)) != 0 or (b1 & 7) == 0:
+        return False
+    return t <= 9 or 16 <= t <= 21 or t in (32, 33, 34, 35, 39, 40)
+
+
+def _read_nal(m, p, end, ls, hevc):
+    """Hosszelőtagos NAL a p-nél: (NAL kezdete, hossza, VCL-e) vagy None."""
+    hb = 2 if hevc else 1
+    if p + ls + hb > end:
+        return None
+    ln = int.from_bytes(m[p:p + ls], "big")
+    if ln < hb or ln > _SALV_MAXNAL or p + ls + ln > end:
+        return None
+    b0 = m[p + ls]
+    if hevc:
+        if not _hevc_nal_ok(b0, m[p + ls + 1]):
+            return None
+        vcl = ((b0 >> 1) & 0x3F) < 32
+    else:
+        if not _h264_nal_ok(b0):
+            return None
+        vcl = (b0 & 0x1F) in (1, 5)
+    return p + ls, ln, vcl
+
+
+class _NalCtx(object):
+    """A NAL-felismerés környezete: ismert PPS-azonosítók, frame_num hossza, a várt következő frame_num."""
+
+    def __init__(self, cfg=None, hevc=False):
+        self.hevc = hevc
+        self.pps_ids = set()
+        self.log2_fn = None
+        self.expected_fn = None
+        for nal in (cfg or {}).get("ps", []):
+            self.learn(nal)
+
+    def learn(self, nal):
+        """Paraméterkészlet (SPS / PPS) feldolgozása a nyers NAL-ból (a fejléccel együtt)."""
+        try:
+            if self.hevc:
+                t = (nal[0] >> 1) & 0x3F
+                if t == 34:                      # PPS: pps_pic_parameter_set_id
+                    self.pps_ids.add(_Bits(_unesc(nal[2:10])).ue())
+            else:
+                t = nal[0] & 0x1F
+                if t == 8:
+                    self.pps_ids.add(_Bits(_unesc(nal[1:9])).ue())
+                elif t == 7:
+                    sp = _parse_sps(nal[1:])
+                    if sp.get("log2_fn"):
+                        self.log2_fn = sp["log2_fn"]
+        except Exception:
+            pass
+
+
+def _slice_hdr_h264(m, ns, ln, ctx):
+    """(first_mb, slice_type, pps_id, frame_num vagy None) a H.264 szeletfejlécből."""
+    try:
+        r = _Bits(_unesc(bytes(m[ns + 1:ns + 1 + min(ln - 1, 24)])))
+        fm, st, pps = r.ue(), r.ue(), r.ue()
+        fn = r.u(ctx.log2_fn) if ctx.log2_fn else None
+        return fm, st, pps, fn
+    except Exception:
+        return None
+
+
+def _slice_ok(m, ns, ln, hevc, ctx, strict):
+    """Egy VCL (szelet) NAL szeletfejléc-ellenőrzése: kép első szelete (first_mb = 0), érvényes típus, ismert PPS,
+    és (szigorúan) a frame_num folytonossága. A hangadatban véletlenül előforduló bájtok ezt gyakorlatilag nem teljesítik."""
+    if hevc:
+        t = (m[ns] >> 1) & 0x3F
+        try:
+            r = _Bits(_unesc(bytes(m[ns + 2:ns + 2 + 8])))
+            if not r.u(1):
+                return False                     # first_slice_segment_in_pic_flag
+            if 16 <= t <= 23:
+                r.u(1)
+            pps = r.ue()
+        except Exception:
+            return False
+        return pps <= 63 and (not ctx.pps_ids or pps in ctx.pps_ids)
+    h = _slice_hdr_h264(m, ns, ln, ctx)
+    if not h:
+        return False
+    fm, st, pps, fn = h
+    if st > 9 or pps > 255 or (ctx.pps_ids and pps not in ctx.pps_ids):
+        return False
+    if fm != 0:
+        return not strict                        # a kép későbbi szelete: nem kezdőpont
+    t = m[ns] & 0x1F
+    if t == 5:
+        return fn in (0, None)
+    if strict and fn is not None and ctx.expected_fn is not None and fn != ctx.expected_fn:
+        return False
+    return True
+
+
+def _nal_start_ok(m, p, end, ls, hevc, ctx, strict):
+    """p-nél érvényes (kép)kezdet van-e: szelet-NAL erős ellenőrzéssel, vagy legfeljebb 4 nem-VCL NAL után szelet."""
+    q = p
+    for _ in range(5):
+        r = _read_nal(m, q, end, ls, hevc)
+        if not r:
+            return False
+        if r[2]:
+            return _slice_ok(m, r[0], r[1], hevc, ctx, strict)
+        q = r[0] + r[1]
+    return False
+
+
+def _nal_resync(m, p, end, ls, hevc, ctx):
+    """A következő hely, ahol érvényes képkezdet van (a hangadat / sérült rész után): előbb szigorúan
+    (frame_num folytonos), ha nincs ilyen, enyhébben (sérült képek után a folytonosság megszakadhat)."""
+    pat = re.compile(b"\x00[\x00-\x1f]" if ls == 4 else b"[\x00-\x1f]")
+    for strict in (True, False):
+        for mt in pat.finditer(m, p, end):
+            if _nal_start_ok(m, mt.start(), end, ls, hevc, ctx, strict):
+                return mt.start()
+    return None
+
+
+def _mp4_find_mdat(m):
+    """Az mdat adatrésze: (kezdet, vég) vagy None; a legnagyobb mdat nyer (a méret 0 / EOF utáni is lehet)."""
+    n, pos, best = len(m), 0, None
+    while True:
+        i = m.find(b"mdat", pos)
+        if i < 0:
+            break
+        pos = i + 1
+        if i < 4:
+            continue
+        size = int.from_bytes(m[i - 4:i], "big")
+        start = i + 4
+        if size == 1 and i + 12 <= n:
+            size, start = int.from_bytes(m[i + 4:i + 12], "big"), i + 12
+        end = n if size == 0 else min(n, i - 4 + size)
+        if end - start > 64 and (best is None or end - start > best[1] - best[0]):
+            best = (start, end)
+    return best
+
+
+def _ref_codec_config(ref):
+    """A referencia-felvétel avcC / hvcC dobozából: dict(codec, ls, ps=[NAL…]) vagy None."""
+    import mmap
+    if not ref or not os.path.isfile(ref) or os.path.getsize(ref) < 64:
+        return None
+    with open(ref, "rb") as f:
+        m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            i = m.find(b"avcC")
+            if i >= 0 and i + 12 < len(m):
+                d = bytes(m[i + 4:i + 4 + 2048])
+                ls, ps, p = (d[4] & 3) + 1, [], 6
+                for _ in range(d[5] & 0x1F):
+                    ln = int.from_bytes(d[p:p + 2], "big")
+                    ps.append(d[p + 2:p + 2 + ln])
+                    p += 2 + ln
+                for _ in range(d[p]):
+                    ln = int.from_bytes(d[p + 1:p + 3], "big")
+                    ps.append(d[p + 3:p + 3 + ln])
+                    p += 2 + ln
+                if ps:
+                    return {"codec": "h264", "ls": ls, "ps": ps}
+            i = m.find(b"hvcC")
+            if i >= 0 and i + 30 < len(m):
+                d = bytes(m[i + 4:i + 4 + 4096])
+                ls, ps, p = (d[21] & 3) + 1, [], 23
+                for _a in range(d[22]):
+                    cnt = int.from_bytes(d[p + 1:p + 3], "big")
+                    p += 3
+                    for _b in range(cnt):
+                        ln = int.from_bytes(d[p:p + 2], "big")
+                        ps.append(d[p + 2:p + 2 + ln])
+                        p += 2 + ln
+                if ps:
+                    return {"codec": "hevc", "ls": ls, "ps": ps}
+        finally:
+            m.close()
+    return None
+
+
+def salvage_mp4_video(src, dst_raw, ref=None, progress=None, cancel=None):
+    """MP4 / MOV index (moov) nélkül: a H.264 / H.265 videó NAL-egységeinek visszanyerése az mdat-ból
+    Annex B nyers folyamba. A hangadatot (a határok az index nélkül nem ismertek) kihagyja, a sérült
+    részeknél újraszinkronizál. Paraméterkészlet (SPS / PPS / VPS): a referencia-fájlból vagy a folyamból.
+    Visszatér: dict(ok, codec, nals, frames, gaps, skipped, msg)."""
+    import mmap
+    progress = progress or (lambda f: None)
+    res = {"ok": False, "codec": "", "nals": 0, "frames": 0, "gaps": 0, "skipped": 0, "msg": ""}
+    cfg = _ref_codec_config(ref)
+    with open(src, "rb") as fh:
+        if os.path.getsize(src) < 64:
+            res["msg"] = L("A fájl üres vagy túl kicsi.", "The file is empty or too small.")
+            return res
+        m = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            md = _mp4_find_mdat(m) or (0, len(m))
+            start, end = md
+            ls = cfg["ls"] if cfg else 4
+            if cfg:
+                hevc = cfg["codec"] == "hevc"
+            else:           # kodek-tipp: melyik nyer több érvényes NAL-t az elején
+                best = (-1, False)
+                for hv in (False, True):
+                    cx = _NalCtx(None, hv)
+                    p, c, lim = start, 0, min(end, start + 8 * 1024 * 1024)
+                    while p < lim and c < 5000:
+                        r = _read_nal(m, p, end, ls, hv)
+                        if r:
+                            p, c = r[0] + r[1], c + 1
+                        else:
+                            q = _nal_resync(m, p + 1, lim, ls, hv, cx)
+                            if q is None:
+                                break
+                            p = q
+                    best = max(best, (c, hv))
+                hevc = best[1]
+            ctx = _NalCtx(cfg, hevc)
+            sc = b"\x00\x00\x00\x01"
+            have_ps, inband_ps = False, False
+            with open(dst_raw, "wb") as out:
+                if cfg:
+                    for nal in cfg["ps"]:
+                        out.write(sc + nal)
+                    have_ps = True
+                p, last_pct = start, -1
+                while p < end:
+                    if cancel is not None and cancel.is_set():
+                        raise AnalyzeCancelled()
+                    r = _read_nal(m, p, end, ls, hevc)
+                    ok = False
+                    if r:
+                        ok = _slice_ok(m, r[0], r[1], hevc, ctx, True) if r[2] else \
+                            _nal_start_ok(m, p, end, ls, hevc, ctx, False)
+                        if r[2] and not ok:      # folytatólagos szelet (nem kép első szelete) vagy frame_num-ugrás
+                            h = None if hevc else _slice_hdr_h264(m, r[0], r[1], ctx)
+                            ok = bool(h and h[0] != 0 and h[1] <= 9 and (not ctx.pps_ids or h[2] in ctx.pps_ids))
+                    if ok:
+                        ns, ln, vcl = r
+                        out.write(sc)
+                        out.write(m[ns:ns + ln])
+                        res["nals"] += 1
+                        if vcl:
+                            res["frames"] += 1
+                            if not hevc:
+                                h = _slice_hdr_h264(m, ns, ln, ctx)
+                                if h and h[0] == 0 and h[3] is not None and ctx.log2_fn:
+                                    ri = (m[ns] >> 5) & 3
+                                    ctx.expected_fn = ((h[3] + 1) if ri else h[3]) % (1 << ctx.log2_fn)
+                        else:
+                            t = (m[ns] & 0x1F) if not hevc else ((m[ns] >> 1) & 0x3F)
+                            if (not hevc and t in (7, 8)) or (hevc and t in (32, 33, 34)):
+                                inband_ps = True
+                                ctx.learn(bytes(m[ns:ns + min(ln, 64)]))
+                        p = ns + ln
+                    else:
+                        q = _nal_resync(m, p + 1, end, ls, hevc, ctx)
+                        if q is None:
+                            res["skipped"] += end - p
+                            break
+                        res["gaps"] += 1
+                        res["skipped"] += q - p
+                        p = q
+                    pct = int(100 * (p - start) / max(1, end - start))
+                    if pct != last_pct:
+                        last_pct = pct
+                        progress(pct / 100.0)
+        finally:
+            m.close()
+    res["codec"] = "hevc" if hevc else "h264"
+    res["ok"] = res["frames"] > 0 and (have_ps or inband_ps)
+    if res["frames"] == 0:
+        res["msg"] = L("Nem található videó NAL-egység az adatban.", "No video NAL units were found in the data.")
+    elif not (have_ps or inband_ps):
+        res["msg"] = L("Hiányzik az SPS / PPS: adj meg ép referencia-felvételt (azonos eszközről / beállításokkal).",
+                       "SPS / PPS is missing: provide a healthy reference recording (same device / settings).")
+    progress(1.0)
+    return res
+
+
+# ---- szignatúra-keresés, ellenőrzés, vezérlés ------------------------------------------
+
+def sniff_container(path, limit=64):
+    """Konténer-aláírások keresése a fájlban: [(eltolás, fajta), ...] (legfeljebb limit találat).
+    Fajták: mkv, mp4, avi, ts, ps, ogg, flac, mp3. A találatot a szerkezet is megerősíti (DocType, ftyp márka,
+    5 szinkronbájt 188 bájtonként …), hogy a videóadatban véletlenül előforduló bájtok ne tévesszenek meg."""
+    import mmap
+    out = []
+    if not os.path.isfile(path) or os.path.getsize(path) < 16:
+        return out
+    with open(path, "rb") as fh:
+        m = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            n = len(m)
+
+            def add(off, kind):
+                if len(out) < limit:
+                    out.append((off, kind))
+            for mt in re.finditer(b"\\x1a\\x45\\xdf\\xa3", m):
+                seg = bytes(m[mt.start():mt.start() + 80])
+                if b"matroska" in seg or b"webm" in seg:
+                    add(mt.start(), "mkv")
+            for mt in re.finditer(b"ftyp", m):
+                o = mt.start() - 4
+                if o >= 0 and 8 <= int.from_bytes(m[o:o + 4], "big") <= 256 and \
+                        re.fullmatch(rb"[ -~]{4}", bytes(m[mt.start() + 4:mt.start() + 8]) or b""):
+                    add(o, "mp4")
+            for mt in re.finditer(b"RIFF", m):
+                if bytes(m[mt.start() + 8:mt.start() + 12]) == b"AVI ":
+                    add(mt.start(), "avi")
+            for mt in re.finditer(b"OggS\\x00\\x02", m):
+                add(mt.start(), "ogg")
+            for mt in re.finditer(b"fLaC\\x00\\x00\\x00", m):
+                add(mt.start(), "flac")
+            for mt in re.finditer(b"\\x00\\x00\\x01\\xba", m):
+                if m[mt.start() + 4] & 0xC0 in (0x40, 0x20):
+                    add(mt.start(), "ps")
+                    break
+            for mt in re.finditer(b"ID3[\\x02-\\x04]\\x00", m):
+                add(mt.start(), "mp3")
+                break
+            # MPEG-TS: 0x47, 5 szinkronbájt 188 (vagy 192) bájtonként
+            for step in (188, 192):
+                lim = min(n, 8 * 1024 * 1024)
+                for i in range(0, lim - 5 * step):
+                    if m[i] == 0x47 and all(m[i + k * step] == 0x47 for k in range(1, 5)):
+                        add(max(0, i - (4 if step == 192 else 0)), "ts")
+                        break
+                else:
+                    continue
+                break
+        finally:
+            m.close()
+    return sorted(set(out))
+
+
+def _salv_check(path, fp, cancel=None):
+    """Elfogadható-e a kimenet: létezik, van legalább egy folyam és pozitív hossz. (ok, hossz mp, folyamok)"""
+    import json
+    if not os.path.isfile(path) or os.path.getsize(path) < 512 or not fp:
+        return False, 0.0, 0
+    rc, out = _ext_run([fp, "-v", "error", "-show_entries", "format=duration:stream=codec_type", "-of", "json", path],
+                       cancel, timeout=300)
+    try:
+        j = json.loads(out)
+    except ValueError:
+        return False, 0.0, 0
+    dur = _ext_f((j.get("format") or {}).get("duration")) or 0.0
+    ns = len(j.get("streams") or [])
+    return (ns >= 1 and dur > 0.3), dur, ns
+
+
+def _salv_cmd(ff, src, dst, pre=()):
+    cont = _cont_from_ext(dst, "mkv")
+    maps = ["-map", "0:v?", "-map", "0:a?"] + (["-map", "0:s?"] if cont in ("ts", "m2ts", "mkv") else [])
+    return [ff, "-hide_banner", "-loglevel", "error", "-y", "-nostdin", "-err_detect", "ignore_err",
+            "-fflags", "+discardcorrupt+genpts"] + list(pre) + ["-i", src] + maps + ["-c", "copy"] + _fmt_args(cont) + [dst]
+
+
+def salvage_file(src, dst, ff, fp, progress=None, cancel=None, ref=None):
+    """Sérült vagy fejléc nélküli fájl mentése új fájlba (lásd a fejezet leírását). Az eredetit nem módosítja.
+    Visszatér: napló-dict: ok, method, clean, steps [(lépés, eredmény-szöveg)], notes."""
+    import shutil
+    import tempfile
+    progress = progress or (lambda f: None)
+    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+        raise ValueError(L("A cél nem lehet maga az eredeti fájl.", "The target cannot be the original file."))
+    log = {"src": src, "dst": dst, "ok": False, "method": None, "clean": None, "steps": [], "notes": [],
+           "ref": ref or ""}
+    tmpdir = tempfile.mkdtemp(prefix="lvt_salv_", dir=os.path.dirname(os.path.abspath(dst)))
+
+    def rm(p):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+    def accept(name, detail):
+        ok, dur, ns = _salv_check(dst, fp, cancel)
+        log["steps"].append((name, "%s – %s" % (detail, L("%d folyam, %.1f s" % (ns, dur), "%d streams, %.1f s" % (ns, dur)))
+                             if ok else "%s – %s" % (detail, L("nem használható kimenet", "unusable output"))))
+        if not ok:
+            rm(dst)
+        return ok
+
+    def run_cmd(cmd):
+        rm(dst)
+        try:
+            rc, _o = _ext_run(cmd, cancel, timeout=6 * 3600)
+        except AnalyzeCancelled:
+            raise
+        except Exception:
+            rc = -1
+        return rc
+
+    def step_remux(name, srcp, pre=()):
+        rc = run_cmd(_salv_cmd(ff, srcp, dst, pre))
+        return accept(name, L("ffmpeg rc=%s" % rc, "ffmpeg rc=%s" % rc))
+
+    try:
+        names = []
+        plan = []
+        plan.append(("1 közvetlen újracsomagolás", lambda: step_remux("1 közvetlen újracsomagolás", src)))
+        plan.append(("2 nagyobb elemzési ablak", lambda: step_remux("2 nagyobb elemzési ablak", src,
+                                                                    ["-probesize", "1G", "-analyzeduration", "1G"])))
+        sig = {}
+
+        def skip_head():
+            sg = sniff_container(src)
+            sig["v"] = sg
+            cand = [x for x in sg if x[0] > 0][:4]
+            if not cand:
+                log["steps"].append(("3 a fájl elejének átugrása", L("nincs későbbi konténer-aláírás", "no later container signature")))
+                return False
+            for off, kind in cand:
+                tp = os.path.join(tmpdir, "head_skipped.bin")
+                with open(src, "rb") as a, open(tp, "wb") as b:
+                    a.seek(off)
+                    shutil.copyfileobj(a, b, 8 * 1024 * 1024)
+                ok = step_remux("3 a fájl elejének átugrása (%s @ %d)" % (kind, off), tp)
+                rm(tp)
+                if ok:
+                    log["notes"].append(L("A fájl első %d bájtja sérült volt, átugrottuk (%s)." % (off, kind),
+                                          "The first %d bytes were damaged and were skipped (%s)." % (off, kind)))
+                    return True
+            return False
+        plan.append(("3 a fájl elejének átugrása", skip_head))
+
+        def forced():
+            kinds = [k for _o, k in (sig.get("v") or sniff_container(src))]
+            fm = []
+            for k in kinds + ["ts", "ps", "h264", "hevc"]:
+                f = {"ts": "mpegts", "ps": "mpeg", "mp4": "mov", "mkv": "matroska", "avi": "avi", "ogg": "ogg",
+                     "flac": "flac", "mp3": "mp3", "h264": "h264", "hevc": "hevc"}.get(k)
+                if f and f not in fm:
+                    fm.append(f)
+            for f in fm:
+                if step_remux("4 kényszerített formátum (-f %s)" % f, src, ["-f", f]):
+                    # a nyers folyam-bemenet (h264 / hevc) bármit "elfogad": ellenőrizzük, hogy dekódolható-e
+                    if f in ("h264", "hevc", "mpeg", "mp3"):
+                        v = _ext_verify(dst, ff, fp, cancel)
+                        if v["frames"] < 5 or v["dec"] > max(5, v["frames"] // 20):
+                            log["steps"][-1] = (log["steps"][-1][0], L("a dekódolás megbízhatatlan, elvetve",
+                                                                       "decoding unreliable, discarded"))
+                            rm(dst)
+                            continue
+                    return True
+            return False
+        plan.append(("4 kényszerített formátum", forced))
+
+        def mkv_rebuild():
+            sg = sig.get("v") or sniff_container(src)
+            tmp = os.path.join(tmpdir, "rebuilt.mkv")
+            _say("Matroska újraépítése: a sávleírás keresése, majd a klaszterek és blokkok újraírása…",
+                 "Matroska rebuild: finding the track description, then rewriting clusters and blocks…")
+            r = salvage_mkv(src, tmp, ref, lambda f: progress(0.5 + 0.3 * f), cancel)
+            if not r["ok"]:
+                log["steps"].append(("5 Matroska újraépítése", r["msg"] or L("sikertelen", "failed")))
+                rm(tmp)
+                return False
+            det = L("%d klaszter, %d blokk, sávleírás %s" % (r["clusters"], r["blocks"], r["tracks_from"]),
+                    "%d clusters, %d blocks, track description %s" % (r["clusters"], r["blocks"], r["tracks_from"]))
+            ok = step_remux("5 Matroska újraépítése", tmp)
+            if ok:
+                log["notes"].append(L("A Matroska-fejlécet újraépítettük (%s); kihagyott bájt: %d." % (r["tracks_from"], r["skipped"]),
+                                      "The Matroska header was rebuilt (%s); skipped bytes: %d." % (r["tracks_from"], r["skipped"])))
+            log["steps"][-1] = (log["steps"][-1][0], det + " → " + log["steps"][-1][1])
+            rm(tmp)
+            return ok
+        plan.append(("5 Matroska újraépítése", mkv_rebuild))
+
+        def mp4_video():
+            raw = os.path.join(tmpdir, "video.raw")
+            _say("MP4 videó visszanyerése: a H.264 / H.265 NAL-egységek keresése az adatban (a hang kimarad)…",
+                 "MP4 video recovery: finding the H.264 / H.265 NAL units in the data (audio is skipped)…")
+            r = salvage_mp4_video(src, raw, ref, lambda f: progress(0.8 + 0.15 * f), cancel)
+            if not r["ok"]:
+                log["steps"].append(("6 MP4 videó visszanyerése", r["msg"] or L("sikertelen", "failed")))
+                rm(raw)
+                return False
+            fps = []
+            if ref and fp:
+                rc, out = _ext_run([fp, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                    "stream=r_frame_rate", "-of", "csv=p=0", ref], cancel, timeout=120)
+                v = out.strip().split(",")[0] if out.strip() else ""
+                if "/" in v and not v.startswith("0/"):
+                    fps = ["-framerate", v]
+            # a nyers folyamnak nincs időbélyege: az MP4-író a dts-ből dolgozik, a Matroska-író viszont pts-t kér
+            # ("unknown timestamp"), ezért előbb MP4-be csomagoljuk, onnan megy a kért formátumba
+            mid = os.path.join(tmpdir, "video_mid.mp4")
+            rc = run_cmd([ff, "-hide_banner", "-loglevel", "error", "-y", "-nostdin"] + fps +
+                         ["-f", r["codec"], "-i", raw, "-c", "copy", mid])
+            if rc == 0:
+                rc = run_cmd(_salv_cmd(ff, mid, dst))
+            rm(mid)
+            det = L("%s, %d kocka, %d újraszinkronizálás, kihagyott bájt: %d (hang nélkül)"
+                    % (r["codec"], r["frames"], r["gaps"], r["skipped"]),
+                    "%s, %d frames, %d resyncs, skipped bytes: %d (no audio)" % (r["codec"], r["frames"], r["gaps"], r["skipped"]))
+            ok = accept("6 MP4 videó visszanyerése", det)
+            if ok:
+                log["notes"].append(L("Az MP4 index (moov) hiányában csak a videó nyerhető vissza; a hang kereteinek határai "
+                                      "az index nélkül nem ismertek, ezért a hang nem került át.",
+                                      "Without the MP4 index (moov) only the video can be recovered; the audio frame boundaries "
+                                      "are unknown without the index, so the audio was not transferred."))
+                if not fps:
+                    log["notes"].append(L("A képfrekvencia a folyamból (SPS) / alapértelmezésből származik: referencia-fájllal pontosabb.",
+                                          "The frame rate comes from the stream (SPS) / a default: a reference file makes it exact."))
+            rm(raw)
+            return ok
+        plan.append(("6 MP4 videó visszanyerése", mp4_video))
+
+        for i, (nm, fn) in enumerate(plan):
+            progress(0.05 + 0.85 * i / len(plan))
+            _say("Mentés %d / %d – %s…" % (i + 1, len(plan), nm), "Rescue %d / %d – %s…" % (i + 1, len(plan), nm))
+            if fn():
+                log["ok"], log["method"] = True, nm
+                break
+        if log["ok"]:
+            _say("Az új fájl ellenőrzése: teljes dekódolás ffmpeg-gel…", "Verifying the new file: full decode with ffmpeg…")
+            v = _ext_verify(dst, ff, fp, cancel)
+            log["clean"] = bool(v.get("clean"))
+            log["verify"] = v
+        progress(1.0)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return log
+
+
 def ffmpeg_path_guess(core=None):
     """Az ffmpeg program helye: a joiner beállítása, különben a PATH.
     Ha a hoszt letiltja a külső programokat (EXTERNAL_OK = False), nem keres és nem indít semmit."""
@@ -2678,10 +4091,63 @@ def _hidden_kwargs():
     return {}
 
 
-def ffmpeg_remux(src, dst, ffmpeg, cancel=None, timeout=3600):
+def _drop_audio_args(pts_list, shift=0.0):
+    """Az első hangfolyam megadott időbélyegű csomagjait kihagyó ffmpeg-kapcsolók (-c:a copy mellé):
+    a noise bitstream-szűrő drop kifejezése; a kimaradó csomagok helyén 1 csomagnyi csend marad,
+    a többi csomag nem változik. A vessző a bsf-láncban elválasztó, ezért \\, kell.
+    shift: az ffmpeg a kimeneti időbélyegeket eltolhatja (a bemenet kezdőideje szerint), és a szűrő már az
+    eltolt időt látja; hogy melyik időtengelyen illeszkedik, azt a _pick_drop_shift próbával dönti el."""
+    pts = sorted({round(float(t), 6) for t in (pts_list or [])})[:_AUDIO_FAULT_CAP]
+    if not pts:
+        return []
+    return ["-bsf:a:0", "noise=drop=" + "+".join("lt(abs(pts*tb-%.6f)\\,0.0006)" % (t + (shift or 0.0)) for t in pts)]
+
+
+def _pick_drop_shift(src, ff, faults, shift, cancel=None):
+    """Próbafuttatás (csak a hangfolyam, kimeneti fájl nélkül), hogy a kihagyás pontos legyen.
+    Visszatér:
+      None  – az ffmpeg a hibás csomagokat magától is kihagyja (pl. Opus: a parser hibásnak jelöli, a +discardcorrupt
+              eldobja), ezért nincs szükség kihagyó szűrőre (az még a szomszédos jó csomagot is elvinné);
+      shift – az az időeltolás, amelyen a szűrő pontosan annyi csomagot hagy ki, ahány hibás van;
+      0.0   – egyik változat sem pontos (a szűrő eltolás nélkül kerül be)."""
+    import subprocess
+    if not faults:
+        return 0.0
+
+    def count(extra, flags="+discardcorrupt+genpts"):
+        cmd = [ff, "-v", "error", "-nostdin", "-err_detect", "ignore_err", "-fflags", flags,
+               "-i", src, "-map", "0:a:0", "-c", "copy"] + extra + ["-f", "framecrc", "-"]
+        try:
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                               encoding="utf-8", errors="replace", timeout=3600, **_hidden_kwargs())
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return sum(1 for ln in p.stdout.splitlines() if ln and not ln.startswith("#"))
+    base = count([])
+    if base is None:
+        return 0.0
+    raw = count([], "+noparse")        # a demuxer nyers csomagjai (a parser nélkül)
+    if raw is not None and raw - base >= len(faults):
+        return None                    # az ffmpeg a hibás csomagokat már magától kihagyja
+    cands = [0.0] + ([shift] if shift and abs(shift) >= 0.0006 else [])
+    for v in cands:
+        if cancel is not None and cancel.is_set():
+            raise AnalyzeCancelled()
+        if count(_drop_audio_args(faults, v)) == base - len(faults):
+            return v
+    return 0.0
+
+
+def ffmpeg_remux(src, dst, ffmpeg, cancel=None, timeout=3600, drop_audio=None, drop_shift=0.0):
     """Külső ffmpeg-folyamat: hibatűrő újracsomagolás stream-másolással (új fájlba).
     A célformátumot a dst kiterjesztése adja (mkv, mp4, mov, ts, m2ts, webm); kodek nem változik.
+    drop_audio: az elemzés által megtalált hibás hangcsomagok időbélyegei (mp): ezeket kihagyja (veszteségmentes).
+    drop_shift: az elemzés által mért időeltolás-jelölt; a végleges értéket próbafuttatás választja ki.
     Ez nem a saját kód része: az ffmpeg a programon kívül fut."""
+    if drop_audio:
+        drop_shift = _pick_drop_shift(src, ffmpeg, drop_audio, drop_shift, cancel)
+        if drop_shift is None:             # az ffmpeg magától is kihagyja a hibás csomagokat
+            drop_audio, drop_shift = None, 0.0
     import subprocess
     cont = _cont_from_ext(dst, "ts")
     maps = ["-map", "0:v?", "-map", "0:a?"]
@@ -2689,7 +4155,7 @@ def ffmpeg_remux(src, dst, ffmpeg, cancel=None, timeout=3600):
         maps += ["-map", "0:s?"]
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
            "-err_detect", "ignore_err", "-fflags", "+discardcorrupt+genpts",
-           "-i", src] + maps + ["-c", "copy"] + _fmt_args(cont) + [dst]
+           "-i", src] + maps + ["-c", "copy"] + _drop_audio_args(drop_audio, drop_shift) + _fmt_args(cont) + [dst]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **_hidden_kwargs())
     return p.returncode, (p.stderr or "").strip()
 
@@ -2796,7 +4262,16 @@ Gombok
   sérült adat átugrása, PTS/DTS újragenerálás, SPS/PPS ismétlés, hang-kiegyenlítés, CFR,
   rövid GOP). Az elemzés alapján ajánlott beállítást ad; a kimenetet ellenőrzi. Az eredeti
   fájl nem változik.
-• FFmpeg-újracsomagolás… – hibatűrő másolás az ffmpeg programmal, tetszőleges formátumba.
+• FFmpeg-újracsomagolás… – hibatűrő másolás az ffmpeg programmal, tetszőleges formátumba. Ha az elemzés
+  hibás hangcsomagot (pl. érvénytelen Opus-csomag) talált, azokat veszteségmentesen kihagyja (a többi
+  hang és a videó változatlan), majd ellenőrzi az új fájlt.
+• Sérült / fejléc nélküli fájl mentése… – lépésről lépésre próbálkozik (az első elfogadható eredmény nyer):
+  hibatűrő újracsomagolás, nagyobb elemzési ablak, a fájl elejéről lemaradt szemét átugrása (konténer-
+  aláírás keresése), kényszerített formátum (nyers H.264 / H.265, TS, PS), Matroska-fejléc újraépítése
+  (saját kód: sávleírás a fájlból vagy a referencia-felvételből, a klaszterek érvényes blokkjai), és MP4 / MOV
+  index (moov) nélkül a H.264 / H.265 videó visszanyerése. Ép referencia-felvétel (azonos eszköz és beállítások)
+  segít a hiányzó fejlécnél. MP4 index nélkül a hang nem nyerhető vissza (a hangkeretek határai az index
+  nélkül nem ismertek).
 • Külső ellenőrzés (ffprobe) – az ffprobe adatai és a kulcskockák száma összevetve.
 • H – ez a súgó.
 
@@ -2832,7 +4307,15 @@ Buttons
   (lossless / re-encode / automatic) and ffmpeg techniques (byte-level TS repair, skipping
   damaged data, PTS/DTS regeneration, SPS/PPS repeat, audio gap fix, CFR, short GOP).
   Suggests settings from the analysis and verifies the output. The original is not changed.
-• FFmpeg remux… – error-tolerant copy with ffmpeg, into any supported format.
+• FFmpeg remux… – error-tolerant copy with ffmpeg, into any supported format. If the analysis found faulty
+  audio packets (e.g. invalid Opus packets), they are dropped losslessly (other audio and the video stay
+  unchanged) and the new file is verified.
+• Rescue damaged / headerless file… – tries step by step (the first acceptable result wins): error-tolerant
+  remux, larger probe window, skipping junk at the start (container signature search), forced format (raw
+  H.264 / H.265, TS, PS), Matroska header rebuild (own code: track description from the file or a reference
+  recording, the valid blocks of the clusters), and recovery of H.264 / H.265 video from MP4 / MOV without
+  the index (moov). A healthy reference recording (same device and settings) helps with a missing header.
+  Without the MP4 index the audio cannot be recovered (the audio frame boundaries are unknown).
 • External check (ffprobe) – ffprobe data compared with the keyframe count.
 • H – this help.
 
@@ -2916,6 +4399,9 @@ class AnalyzerTab:
         self.core = _CORE
         self.var_path = tk.StringVar(value=L("Nincs fájl betöltve", "No file loaded"))
         self.var_pct = tk.StringVar(value="")
+        self.var_status = tk.StringVar(value="")
+        self._live_log = False
+        self._run_log = []
         self.var_verdict = tk.StringVar(value="")
         self._polling = False
         self._help_win = None
@@ -2948,6 +4434,7 @@ class AnalyzerTab:
         r2.pack(fill="x")
         btn(r2, "repair", L("Javítás (új fájl)…", "Repair (new file)…"), self.repair)
         btn(r2, "remux", L("FFmpeg-újracsomagolás (formátumválasztással)…", "FFmpeg remux (choose format)…"), self.remux)
+        btn(r2, "salvage", L("Sérült / fejléc nélküli fájl mentése…", "Rescue damaged / headerless file…"), self.salvage)
         btn(r2, "probe", L("Külső ellenőrzés (ffprobe)", "External check (ffprobe)"), self.probe)
         btn(r2, "avfix", L("A/V igazítás (hang eleje)…", "A/V align (audio head)…"), self.avfix)
 
@@ -2957,6 +4444,7 @@ class AnalyzerTab:
         self.pb = ttk.Progressbar(bar, maximum=1000, value=0)
         self.pb.pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Label(bar, textvariable=self.var_pct, width=7).pack(side="left")
+        ttk.Label(parent, textvariable=self.var_status, padding=(10, 0), foreground="#555555").pack(fill="x")
         self.lbl_verdict = tk.Label(parent, textvariable=self.var_verdict, anchor="w", padx=10, pady=4,
                                     font=bold, fg=self._verdict_color())
         self.lbl_verdict.pack(fill="x")
@@ -3074,7 +4562,7 @@ class AnalyzerTab:
         self.txt.configure(state="disabled")
 
     # ---- háttérfeladat ----
-    def _start(self, label, fn, on_done):
+    def _start(self, label, fn, on_done, live_log=False):
         if self.busy:
             return
         self.busy = True
@@ -3083,7 +4571,12 @@ class AnalyzerTab:
         self.lbl_verdict.configure(fg="#333333")
         self.pb["value"] = 0
         self.var_pct.set("0%")
+        self.var_status.set(L("Indul…", "Starting…"))
+        self._run_log = []
+        self._t_start = time.time()
+        self._live_log = bool(live_log)
         self._refresh()
+        _STATUS_CB[0] = lambda msg: self.q.put(("say", msg))
 
         def work():
             try:
@@ -3093,6 +4586,8 @@ class AnalyzerTab:
                 self.q.put(("cancel", None))
             except Exception as e:
                 self.q.put(("err", "%s: %s" % (e.__class__.__name__, e)))
+            finally:
+                _STATUS_CB[0] = None
         threading.Thread(target=work, daemon=True).start()
 
     def run(self):
@@ -3103,7 +4598,7 @@ class AnalyzerTab:
         path, core = self.path, self.core
         self._start(L("Elemzés folyamatban", "Analysis in progress"),
                     lambda prog, canc: analyze_file(path, core, prog, canc),
-                    self._set_report)
+                    self._set_report, live_log=True)
 
     def _set_report(self, rep):
         self.rep = rep
@@ -3130,7 +4625,16 @@ class AnalyzerTab:
 
     def _handle(self, m):
         kind, val = m
-        if kind == "p":
+        if kind == "say":
+            el = time.time() - getattr(self, "_t_start", time.time())
+            self.var_status.set("▶ " + val)
+            self._run_log.append((el, val))
+            if self._live_log:        # az elemzés alatt az alsó ablak az éppen zajló lépéseket írja
+                self.txt.configure(state="normal")
+                self.txt.insert("end", "%s  %s\n" % (time.strftime("%H:%M:%S"), val))
+                self.txt.see("end")
+                self.txt.configure(state="disabled")
+        elif kind == "p":
             self.pb["value"] = int(val * 1000)
             self.var_pct.set("%d%%" % int(val * 100))
         elif kind == "done":
@@ -3142,6 +4646,8 @@ class AnalyzerTab:
                 return
             self.pb["value"] = 1000
             self.var_pct.set("100%")
+            self.var_status.set(L("Kész.", "Done."))
+            self._run_total = time.time() - getattr(self, "_t_start", time.time())
             self._refresh()
             cb(res)
         elif kind == "cancel":
@@ -3180,6 +4686,12 @@ class AnalyzerTab:
         self.txt.configure(state="normal")
         self.txt.delete("1.0", "end")
         self.txt.insert("1.0", rep.to_text())
+        lg = getattr(self, "_run_log", None)
+        if lg and self.rep is rep:        # mit és mennyi ideig csinált az elemzés
+            self.txt.insert("end", "\n== " + L("Futási napló", "Run log") + " ==\n")
+            for i, (el, msg) in enumerate(lg):
+                nxt = lg[i + 1][0] if i + 1 < len(lg) else getattr(self, "_run_total", el)
+                self.txt.insert("end", "  %6.1f s  (%5.1f s)  %s\n" % (el, max(0.0, nxt - el), msg))
         self.txt.configure(state="disabled")
         self._refresh()
 
@@ -3391,6 +4903,8 @@ class AnalyzerTab:
         opts = self._ask_repair_options(av_ms)
         if not opts:
             return
+        opts["drop_audio"] = self._audio_fault_pts()     # hibás hangcsomagok: másolt hangnál kihagyja őket
+        opts["drop_shift"] = self._audio_fault_shift()
         cont = opts["container"] if opts["container"] in _REPAIR_CONT else "mkv"
         dst = self._out_path("_javitott", _REPAIR_CONT[cont]["ext"],
                              self._save_types([cont] + [k for k in _REPAIR_ORDER if k != cont]))
@@ -3461,6 +4975,17 @@ class AnalyzerTab:
             self.var_path.set(dst)
             self.run()
 
+    def _audio_fault_shift(self):
+        return float(getattr(self.rep, "audio_shift", 0.0) or 0.0) if self._audio_fault_pts() else 0.0
+
+    def _audio_fault_pts(self):
+        """Az aktuális fájl elemzésében megtalált hibás hangcsomagok időbélyegei (mp), vagy üres lista."""
+        rep = self.rep
+        if rep is None or os.path.normcase(os.path.abspath(getattr(rep, "path", "") or "")) != \
+                os.path.normcase(os.path.abspath(self.path or "")):
+            return []
+        return [f["pts"] for f in (getattr(rep, "audio_faults", None) or [])]
+
     def remux(self):
         if not self.path or self.busy:
             return
@@ -3475,12 +5000,26 @@ class AnalyzerTab:
         if not dst:
             return
         src = self.path
+        faults = self._audio_fault_pts()          # az elemzés által megtalált hibás hangcsomagok
+        shift = self._audio_fault_shift()
+        fp = ffprobe_path_guess(self.core)
 
         def work(prog, canc):
             prog(0.1)
-            rc, err = ffmpeg_remux(src, dst, ff, canc)
+            if faults:
+                _say("Újracsomagolás: %d hibás hangcsomag kihagyása (próba, majd ffmpeg-másolás)…" % len(faults),
+                     "Remux: dropping %d faulty audio packet(s) (test, then ffmpeg copy)…" % len(faults))
+            else:
+                _say("Újracsomagolás ffmpeg-gel (hibatűrő másolás az új formátumba)…",
+                     "Remux with ffmpeg (error-tolerant copy into the new format)…")
+            rc, err = ffmpeg_remux(src, dst, ff, canc, drop_audio=faults, drop_shift=shift)
+            res = {"rc": rc, "err": err, "dst": dst, "dropped": len(faults), "verify": None}
+            if rc == 0 and faults:                # a javított fájl ellenőrzése: dekódolás hibátlan-e
+                prog(0.6)
+                _say("Az új fájl ellenőrzése: teljes dekódolás ffmpeg-gel…", "Verifying the new file: full decode with ffmpeg…")
+                res["verify"] = _ext_verify(dst, ff, fp, canc)
             prog(1.0)
-            return {"rc": rc, "err": err, "dst": dst}
+            return res
 
         self._start(L("FFmpeg-újracsomagolás", "FFmpeg remux"), work, self._after_remux)
 
@@ -3512,9 +5051,19 @@ class AnalyzerTab:
 
     def _after_remux(self, res):
         if res["rc"] == 0:
+            extra_hu = extra_en = ""
+            if res.get("dropped"):
+                v = res.get("verify") or {}
+                ok = bool(v.get("clean"))
+                extra_hu = ("\n\n%d hibás hangcsomag kihagyva (veszteségmentesen; helyükön egy-egy csomagnyi csend marad).\n"
+                            "Az új fájl dekódolása: %s" % (res["dropped"], "HIBÁTLAN" if ok else
+                            "maradt hiba (dekódolási: %s, időzítési: %s)" % (v.get("dec", "?"), v.get("timing", "?"))))
+                extra_en = ("\n\n%d faulty audio packet(s) dropped (lossless; one packet of silence remains in each place).\n"
+                            "Decoding of the new file: %s" % (res["dropped"], "CLEAN" if ok else
+                            "errors remain (decoding: %s, timing: %s)" % (v.get("dec", "?"), v.get("timing", "?"))))
             if self.mb.askyesno("Lossless Video Toolkit",
-                                L("Az újracsomagolás kész:\n%s\n\nElemezzük?" % res["dst"],
-                                  "Remux done:\n%s\n\nAnalyze it?" % res["dst"])):
+                                L("Az újracsomagolás kész:\n%s%s\n\nElemezzük?" % (res["dst"], extra_hu),
+                                  "Remux done:\n%s%s\n\nAnalyze it?" % (res["dst"], extra_en))):
                 self.path = res["dst"]
                 self.var_path.set(res["dst"])
                 self.run()
@@ -3522,6 +5071,68 @@ class AnalyzerTab:
             self.mb.showerror("Lossless Video Toolkit",
                               L("Az ffmpeg hibát adott (%d):\n%s" % (res["rc"], res["err"][-800:]),
                                 "ffmpeg failed (%d):\n%s" % (res["rc"], res["err"][-800:])))
+
+    def salvage(self):
+        """Sérült vagy fejléc nélküli fájl mentése új fájlba (lásd: salvage_file)."""
+        if self.busy:
+            return
+        ff, fp = ffmpeg_path_guess(self.core), ffprobe_path_guess(self.core)
+        if not ff or not fp:
+            self.mb.showerror("Lossless Video Toolkit",
+                              L("Az ffmpeg / ffprobe nem található (a PATH-on és a joiner beállításai között sem).",
+                                "ffmpeg / ffprobe was not found (neither on PATH nor in the joiner settings)."))
+            return
+        if not self.path:
+            p = self.fdlg.askopenfilename(title=L("Mentendő (sérült) fájl", "File to rescue (damaged)"),
+                                          filetypes=[("*", "*.*")])
+            if not p:
+                return
+            self._set_path(p)
+        ref = ""
+        if self.mb.askyesno("Lossless Video Toolkit",
+                            L("Van ép referencia-felvétel ugyanarról az eszközről, ugyanazokkal a beállításokkal?\n\n"
+                              "Ha a fájl fejléce (sávleírás, SPS / PPS) hiányzik, ebből pótolható. Ha nincs ilyen, "
+                              "válaszolj „Nem”-mel: a program enélkül is megpróbálja.",
+                              "Is there a healthy reference recording from the same device with the same settings?\n\n"
+                              "If the file's header (track description, SPS / PPS) is missing, it can be taken from it. "
+                              "If not, answer “No”: the program tries without it.")):
+            ref = self.fdlg.askopenfilename(title=L("Ép referencia-felvétel", "Healthy reference recording"),
+                                            filetypes=[("*", "*.*")]) or ""
+        dst = self._out_path("_mentett", _REPAIR_CONT["mkv"]["ext"], self._save_types(_REPAIR_ORDER))
+        if not dst:
+            return
+        src = self.path
+
+        def work(prog, canc):
+            return salvage_file(src, dst, ff, fp, prog, canc, ref or None)
+
+        self._start(L("Sérült fájl mentése", "Rescuing damaged file"), work, self._after_salvage)
+
+    def _after_salvage(self, log):
+        steps = "\n".join("• %s: %s" % (a, b) for a, b in log["steps"][-8:])
+        if log["ok"]:
+            v = log.get("verify") or {}
+            state_hu = "dekódolás hibátlan" if log.get("clean") else \
+                "maradt kisebb eltérés (dekódolási: %s, időzítési: %s)" % (v.get("dec", "?"), v.get("timing", "?"))
+            state_en = "decoding clean" if log.get("clean") else \
+                "minor deviations remain (decoding: %s, timing: %s)" % (v.get("dec", "?"), v.get("timing", "?"))
+            notes = "".join("\n– " + n for n in log["notes"])
+            if self.mb.askyesno("Lossless Video Toolkit",
+                                L("A mentés sikerült (%s): %s.\n%s%s\n\nÚj fájl:\n%s\n\nElemezzük?"
+                                  % (log["method"], state_hu, steps, notes, log["dst"]),
+                                  "Rescue succeeded (%s): %s.\n%s%s\n\nNew file:\n%s\n\nAnalyze it?"
+                                  % (log["method"], state_en, steps, notes, log["dst"]))):
+                self.path = log["dst"]
+                self.var_path.set(log["dst"])
+                self.run()
+        else:
+            self.mb.showerror("Lossless Video Toolkit",
+                              L("A fájl nem menthető automatikusan.\n\nPróbált lépések:\n%s\n\n"
+                                "Tipp: ha a fejléc hiányzik (pl. MP4 index nélkül), adj meg ép referencia-felvételt "
+                                "ugyanarról az eszközről, ugyanazokkal a beállításokkal." % steps,
+                                "The file could not be rescued automatically.\n\nSteps tried:\n%s\n\n"
+                                "Tip: if the header is missing (e.g. MP4 without index), provide a healthy reference "
+                                "recording from the same device with the same settings." % steps))
 
     def probe(self):
         if not self.path or self.busy:
