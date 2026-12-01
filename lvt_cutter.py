@@ -145,6 +145,7 @@ _USTR = {
         "cu_col_time": "Időpont", "cu_col_byte": "Offset", "cu_col_type": "Típus",
         "cu_col_part": "Rész", "cu_col_start": "Kezdet", "cu_col_end": "Vég", "cu_col_len": "Hossz", "cu_col_size": "MB",
         "cu_col_cut": "Típus",
+        "cu_show_all": "Minden kulcskocka", "cu_show_idr": "Csak IDR",
         "cu_k_idr": "IDR (tiszta)", "cu_k_rec": "visszaállási pont", "cu_k_start": "a fájl eleje",
         "cu_nokey": "Nem található vágásra alkalmas kulcskocka a fájlban",
         "cu_nocut": "Nincs kiválasztva vágási tartomány",
@@ -256,6 +257,7 @@ _USTR = {
         "cu_col_time": "Time", "cu_col_byte": "Offset", "cu_col_type": "Type",
         "cu_col_part": "Part", "cu_col_start": "Start", "cu_col_end": "End", "cu_col_len": "Length", "cu_col_size": "MB",
         "cu_col_cut": "Type",
+        "cu_show_all": "All keyframes", "cu_show_idr": "IDR only",
         "cu_k_idr": "IDR (clean)", "cu_k_rec": "recovery point", "cu_k_start": "start of file",
         "cu_nokey": "No suitable key frame found",
         "cu_nocut": "No ranges selected",
@@ -1801,18 +1803,28 @@ class CutterTab:
         self.cuts = []
         self._pending_start = None
         self.info = tk.StringVar()
+        self._info_msg = None          # (kulcs, argumentumok): nyelvváltáskor újrafordítjuk
         self.time_clock_var = tk.StringVar(value=tr("cu2_time", "00:00.0"))
         self.manual_range_var = tk.StringVar()
         self._current_play_time = 0.0
         self.outdir = tk.StringVar()
         self.busy, self.cancel = False, threading.Event()
+        self.idr_only = tk.BooleanVar(value=False)
         self.zoom = 1.0
         self.pan_offset = 0.0
         self._pan_x0 = 0
         self._pan_o0 = 0.0
 
+    def _set_info(self, key, *args):
+        self._info_msg = (key, args)
+        self.info.set(tr(key, *args))
+
     def build(self, f):
         tk, ttk = self.tk, self.ttk
+        # a felület nyelvváltáskor újraépül: a korábban beállított szövegeket is frissíteni kell
+        self.time_clock_var.set(tr("cu2_time", fmt_dur(self._current_play_time)))
+        if self._info_msg:
+            self._set_info(self._info_msg[0], *self._info_msg[1])
         top = ttk.Frame(f, padding=8)
         top.pack(fill="x")
         self.btn_open = ttk.Button(top, text=tr("cu_open"), command=self.open_file)
@@ -1849,6 +1861,11 @@ class CutterTab:
         self.btn_start_sep.pack(side="left")
         self.btn_start_merge = ttk.Button(row, text=tr("cu_start_merge"), command=lambda: self.start(merge=True))
         self.btn_start_merge.pack(side="left", padx=6)
+        self.rb_filter = []
+        for key, val in (("cu_show_all", False), ("cu_show_idr", True)):
+            rb = ttk.Radiobutton(row, text=tr(key), variable=self.idr_only, value=val, command=self.on_filter_change)
+            rb.pack(side="left", padx=6)
+            self.rb_filter.append(rb)
         self.btn_cancel = ttk.Button(row, text=tr("b_cancel"), command=self.cancel.set)
         self.btn_cancel.pack(side="right")
         
@@ -1909,10 +1926,27 @@ class CutterTab:
 
         self._btns()
 
+    def _visible(self):
+        """A bal oldali listában és az idővonalon látható kulcskockák (a szűrő szerint)."""
+        cands = self.scan.get("cands", []) if self.scan else []
+        return [c for c in cands if c[3] == "idr"] if self.idr_only.get() else cands
+
+    def on_filter_change(self):
+        # a kijelölt kulcskockát megtartjuk, ha a szűrés után is látszik
+        sel = self.tree_all.selection()
+        old = self.tree_all.set(sel[0], "byte") if sel else None
+        self._fill()
+        for item in self.tree_all.get_children():
+            if self.tree_all.set(item, "byte") == old:
+                self.tree_all.selection_set(item)
+                self.tree_all.see(item)
+                break
+        self.redraw_timeline()
+
     def _fill(self):
         self.tree_all.delete(*self.tree_all.get_children())
         if self.scan:
-            for k in self.scan["cands"]:
+            for k in self._visible():
                 self.tree_all.insert("", "end", values=(fmt_dur(k[0]), k[2], k[3]))
 
         self.tree_sel.delete(*self.tree_sel.get_children())
@@ -1932,7 +1966,7 @@ class CutterTab:
 
     def _btns(self):
         st = "disabled" if self.busy else "normal"
-        for b in (self.btn_open, self.btn_start_sep, self.btn_start_merge, self.btn_add_manual, self.btn_export, self.btn_help):
+        for b in (self.btn_open, self.btn_start_sep, self.btn_start_merge, self.btn_add_manual, self.btn_export, self.btn_help, *self.rb_filter):
             try:
                 b.configure(state=st)
             except:
@@ -1995,7 +2029,7 @@ class CutterTab:
         
         self.cuts.append((best_start, best_end))
         self.manual_range_var.set("")
-        self.info.set(tr("cu2_manual_snap", fmt_dur(best_start[0]), fmt_dur(best_end[0])))
+        self._set_info("cu2_manual_snap", fmt_dur(best_start[0]), fmt_dur(best_end[0]))
         self._fill()
         self.redraw_timeline()
 
@@ -2111,7 +2145,7 @@ class CutterTab:
             if x2 >= 10 and x1 <= w - 10:
                 cv.create_rectangle(max(10, x1), bar_top, min(w - 10, x2), bar_bottom, fill="#8b0000", outline="#ff5252", width=1)
         
-        for c in self.scan.get("cands", []):
+        for c in self._visible():
             cx_pos = base_x0 + (c[0] / dur) * effective_w
             if 10 <= cx_pos <= w - 10:
                 col = "#00E5FF" if c[3] == "idr" else "#888888"
@@ -2131,7 +2165,7 @@ class CutterTab:
         clicked_time = ((event.x - base_x0) / effective_w) * dur
         clicked_time = max(0.0, min(dur, clicked_time))
         
-        cands = self.scan.get("cands", [])
+        cands = self._visible()
         if cands:
             closest_idx = min(range(len(cands)), key=lambda i: abs(cands[i][0] - clicked_time))
             closest_cand = cands[closest_idx]
@@ -2162,11 +2196,11 @@ class CutterTab:
         if not sel or not self.scan:
             return
         idx = self.tree_all.index(sel[0])
-        cand = self.scan["cands"][idx]
+        cand = self._visible()[idx]
         
         if self._pending_start is None:
             self._pending_start = cand
-            self.info.set(tr("cu2_start_set", fmt_dur(cand[0])))
+            self._set_info("cu2_start_set", fmt_dur(cand[0]))
             self._fill()
             self.redraw_timeline()
         else:
@@ -2174,10 +2208,10 @@ class CutterTab:
             if r_start[0] > r_end[0]:
                 r_start, r_end = r_end, r_start
             if r_start[2] == r_end[2]:
-                self.info.set(tr("cu2_same_pt"))
+                self._set_info("cu2_same_pt")
                 return
             self.cuts.append((r_start, r_end))
-            self.info.set(tr("cu2_added", fmt_dur(r_start[0]), fmt_dur(r_end[0])))
+            self._set_info("cu2_added", fmt_dur(r_start[0]), fmt_dur(r_end[0]))
             self._pending_start = None
             self._fill()
             self.redraw_timeline()
@@ -2234,7 +2268,7 @@ class CutterTab:
         if not p: return
         self.set_busy_state(True)
         self.cancel.clear()
-        self.info.set(tr("cu_scanning"))
+        self._set_info("cu_scanning")
 
         def work():
             try:
@@ -2368,7 +2402,7 @@ class CutterTab:
         }
         self.set_busy_state(True)
         self.cancel.clear()
-        self.info.set(tr("cu_smart_running"))
+        self._set_info("cu_smart_running")
 
         def work():
             cleanup = None
@@ -2436,10 +2470,11 @@ class CutterTab:
         if kind == "cready":
             inf, sc, err = m[1]
             if err:
-                self.info.set(tr("cu_nofile"))
+                self._set_info("cu_nofile")
                 dialogs.append(("showwarning", TITLE, err))
             else:
                 self.inf, self.scan, self.cuts, self._pending_start = inf, sc, [], None
+                self._info_msg = None
                 self.info.set("%s  (%s, %d)" % (inf.name, fmt_dur(sc["dur"]), len(sc["cands"])))
                 self._current_play_time = 0.0
                 self.outdir.set(os.path.dirname(os.path.abspath(inf.path)))
