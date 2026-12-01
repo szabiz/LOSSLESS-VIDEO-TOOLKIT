@@ -19,6 +19,7 @@ A video toolkit for Windows that works on your recordings **without quality loss
 - [FFmpeg window](#ffmpeg-window)
   - [Editor](#editor)
   - [Saving cuts](#saving-cuts)
+  - [Multitrack editor](#multitrack-editor)
   - [Convert / exact cut](#convert--exact-cut)
   - [Image effects and VapourSynth](#image-effects-and-vapoursynth)
   - [Video analyzer](#video-analyzer)
@@ -39,6 +40,7 @@ A video toolkit for Windows that works on your recordings **without quality loss
 | **Cutter** | Lossless cutting on keyframes | No |
 | **Smart Cut** | Frame-accurate cuts: re-encodes only the cut edges, copies everything between | Yes |
 | **Editor** | Live preview, waveform timeline, frame-by-frame stepping, A/B markers, cut list with undo/redo | Yes |
+| **Multitrack editor** | Arrange clips on several video and audio tracks: layers, fades, crossfades, per-clip effects, waveform | Yes |
 | **Convert / exact cut** | Re-encoding with presets, one-pass cut-and-join, container and codec choice | Yes |
 | **Image effects** | Resize, crop, rotate, deinterlace, colour, sharpen, denoise, VapourSynth filters, custom `-vf` | Yes |
 | **Analyzer** | Checks the structure and timing of a video file | Partly |
@@ -82,7 +84,7 @@ Smart Cut works on H.264 / AVC, HEVC / H.265, VP9 and AV1 video in MPEG-TS / MTS
 
 ## FFmpeg window
 
-Optional. It uses your own FFmpeg and has these tabs: **Editor**, **Convert / exact cut**, **Video analyzer** and **Setup**.
+Optional. It uses your own FFmpeg and has these tabs: **Editor**, **Multitrack editor**, **Convert / exact cut**, **Video analyzer** and **Setup**.
 
 ### Editor
 
@@ -113,6 +115,18 @@ On saving you choose the method:
 | **I-frame export** | Pure stream copy: cuts on keyframes, video is not re-encoded. The classic fast path. |
 
 To re-encode instead, send the selection to the Convert tab.
+
+### Multitrack editor
+
+An optional tab (the file `lvt_multitrack.py`; if the file is missing, the tab only shows a notice) for arranging clips on several tracks:
+
+- **Tracks:** any number of video (V) and audio (A) tracks; the upper video track is the upper layer. A video clip's own sound can be detached onto an audio track (**Detach audio**); **Re-link picture + audio** joins them again.
+- **Editing:** split (`S`), delete, **Delete + close gap** (everything after the cut moves earlier on all tracks), duplicate (`Ctrl` + `D`), drag clips along the timeline and between tracks, trim the clip edges with the mouse. The **snap** option makes a clip edge stick to the edges of other clips, with a yellow guide line.
+- **Free move:** the **free** checkbox in a track header lets that track's clips be moved, split and deleted independently of their linked picture / audio pair. Unticking it links them again at their current positions.
+- **Per-clip effects:** geometry, light / colour, sharpness / noise, audio, fade in / out and crossfade overlap. Picture effects belong to the video clip, audio effects to the audio clip.
+- **Waveform:** the **Waveform** button calculates and shows a small waveform in the audio clips. It is calculated only when you switch it on (and for audio added while it is on).
+- **Preview and output:** a quick low-resolution preview (about 20 s) and a single-frame preview at the playhead. **→ Convert** sends the whole project to the Convert tab, where codec, quality and container are chosen. The output is always re-encoded.
+- **Projects** are saved as files (New / Open / Save). The current project is also autosaved to `~/.lvt_multitrack_autosave.json` and restored at the next start.
 
 ### Convert / exact cut
 
@@ -172,11 +186,25 @@ Editor tab:
 | Wheel on the timeline | Zoom (`Shift` = pan) |
 | Right mouse drag on the timeline | Pan the timeline |
 
+Multitrack editor tab:
+
+| Key | Action |
+|---|---|
+| `S` | Split the selected clips (or all clips under the playhead) |
+| `Delete` / `Shift` + `Delete` | Delete / delete and close the gap |
+| `Ctrl` + `D` | Duplicate |
+| `Ctrl` + `A` | Select all clips |
+| `Ctrl` + `Z` / `Ctrl` + `Y` | Undo / redo |
+| `←` / `→` | Step one frame (`Shift` = one second) |
+| `Home` / `End` | Go to start / end |
+| `Space` | Play / pause |
+| `Esc` | Clear the selection |
+
 ## External programs (NOT included)
 
 | Program | Used for | Where to get it |
 |---|---|---|
-| FFmpeg, ffprobe, ffplay | Smart Cut, the FFmpeg window, image effects, the analyzer's external check | https://ffmpeg.org/ |
+| FFmpeg, ffprobe, ffplay | Smart Cut, the FFmpeg window (Editor, Multitrack editor, Convert), image effects, the analyzer's external check | https://ffmpeg.org/ |
 | VapourSynth (vspipe) + plugins | VapourSynth filters only (optional) | https://www.vapoursynth.com/ |
 
 The joiner and the extractor work without them. Set the paths in the FFmpeg window and on the VapourSynth tab.
@@ -190,7 +218,7 @@ python mts_joiner.py                          # graphical interface
 python mts_joiner.py -o out.m2ts a.mts b.mts  # command line (in the exe build: cli\LVT_cli.exe)
 ```
 
-Requires Python 3.9+ with tkinter. Optional: Pillow (image-effects preview).
+Requires Python 3.9+ with tkinter. Optional: Pillow (preview of the image effects and of the Multitrack editor; MIT-CMU license).
 
 ## Building the exe (Windows)
 
@@ -210,6 +238,7 @@ Distribute the whole `dist\LVT` folder (the `_internal` folder is required). The
 | `lvt_iframe.py` | I-frame (keyframe) export |
 | `lvt_mp4.py` | MP4 / MOV handling |
 | `lvt_ffmpeg.py` | FFmpeg window: Editor, Convert, Setup |
+| `lvt_multitrack.py` | Multitrack editor (optional tab of the FFmpeg window) |
 | `lvt_analyzer.py` | Video analyzer |
 | `efekt.py`, `efekt_vs.py` | Image effects window and its VapourSynth part |
 | `vs_*.py`, `vs_filters/` | VapourSynth support modules and filter scripts |
