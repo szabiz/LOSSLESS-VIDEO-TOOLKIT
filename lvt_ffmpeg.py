@@ -4,76 +4,76 @@
 # SPDX-FileCopyrightText: 2026 szabiz <szabiz@yahoo.com>
 # Copyright (c) 2026 szabiz <szabiz@yahoo.com>
 """
-Lossless Video Toolkit - OPCIONÁLIS FFmpeg modul (lvt_ffmpeg.py)
+Lossless Video Toolkit - OPTIONAL FFmpeg module (lvt_ffmpeg.py)
 ================================================================
-Szerkesztő (kép + hang, hanghullám, kocka-pontos léptetés), vizsgálat (ffprobe) és
-átalakítás / pontos vágás grafikus felületen, a FELHASZNÁLÓ SAJÁT FFmpeg-jével.
+Editor (video + audio, waveform, frame-accurate stepping), inspection (ffprobe), and
+conversion / accurate trimming in a graphical interface, using the USER'S OWN FFmpeg.
 
-Licenc és működés:
-  * Saját fejlesztésű, eredeti kód MIT licenc alatt; a Python szabványos könyvtárát használja. A Többsávos fül előnézete
-    opcionálisan használja a Pillow csomagot (MIT-CMU licenc), ha telepítve van; nélküle is minden működik.
-  * Az FFmpeg-et NEM tartalmazza, nem csomagolja és nem tölti le. A felhasználó adja meg, hol van az
-    ffmpeg / ffprobe / ffplay (a saját gépén telepítve). Amíg ezt nem teszi és nem kapcsolja be,
-    a modul teljesen inaktív, külső programot nem indít.
-  * Az FFmpeg külön programként fut (parancssori hívás), a saját licence (LGPL vagy GPL, a buildtől
-    függően) rá vonatkozik, nem erre a kódra. A modul kiírja a megadott build licenctípusát.
-  * Ha az FFmpeg-et te terjeszted (pl. a telepítőben), annak licencfeltételeit külön teljesíteni kell.
-  * Megnyitáskor licenc-figyelmeztetés jelenik meg; az OK gomb csak a szöveg végére görgetés után aktív.
-    Az elfogadást a program mappájában lévő jelzőfájl (lvt_ffmpeg_licenc.txt) tartja
-    meg – Pythonnál a .py, exe-nél az exe mappájába –, ezért az ablak csak az ELSŐ
-    megnyitáskor jön elő, és újratelepítés (a mappa törlése) után újra kérdez. A
-    Beállítás fülön a jelző törölhető, azaz a szöveg bármikor újra megnézhető.
+License and operation:
+- Original in-house code under the MIT license; uses the Python standard library. The Multitrack tab's
+    preview optionally uses the Pillow package (MIT-CMU license), if installed; everything works without it as well.
+- Does NOT include, bundle, or download FFmpeg. The user specifies where
+    ffmpeg / ffprobe / ffplay are located (installed on their own machine). Until they do this and enable it,
+    the module is completely inactive and launches no external programs.
+- FFmpeg runs as a separate program (command-line call), its own license (LGPL or GPL, depending on the build)
+    applies to it, not to this code. The module prints the license type of the specified build.
+- If you distribute FFmpeg (e.g., in an installer), its license terms must be fulfilled separately.
+- A license warning appears on open; the OK button only becomes active after scrolling to the end of the text.
+    Acceptance is stored by a flag file in the program's folder (lvt_ffmpeg_licenc.txt)
+    – in the .py folder for Python, or the exe folder for an exe –, so the dialog only appears on
+    FIRST open, and asks again after reinstall (deleting the folder). On the
+    Settings tab the flag can be deleted, i.e., the text can be viewed again anytime.
 
-Használat: az mts_joiner.py "FFmpeg" füle nyitja (külön ablakban), vagy önállóan:  python lvt_ffmpeg.py [fájl]
+Usage: opened by the "FFmpeg" tab of mts_joiner.py (in a separate window), or standalone:  python lvt_ffmpeg.py [file]
 
-Változások a 2.0-s verzióban:
-  * ÚJ FÜL: "Többsávos vágó" (Szerkesztő és Átalakítás között). Külön fájlban él: lvt_multitrack.py (opcionális, mint az efekt.py:
-    ha hiányzik vagy hibás, a fül csak figyelmeztet). Ide csak a kapcsolat került: load_multitrack(), _MultitrackHost,
-    _build_multitrack(), mt_apply(), _mt_run(). A projekt az Átalakítás lista egyetlen elemeként ("▤ MT") jelenik meg,
-    a kodek / minőség / konténer az Átalakítás fül mezőiből jön.
+Changes in version 2.0:
+- NEW TAB: "Multitrack cutter" (between Editor and Convert). Lives in a separate file: lvt_multitrack.py (optional, like efekt.py:
+    if missing or broken, the tab only warns). Only the integration went here: load_multitrack(), _MultitrackHost,
+    _build_multitrack(), mt_apply(), _mt_run(). The project appears as a single item on the Convert list ("▤ MT"),
+    codec / quality / container come from the Convert tab's fields.
 
-Változások az 1.8-as verzióban:
-  * A Smart cut választása az export indításakor felugró, két leírt lehetőséget tartalmazó ablakba került; az Editor korábbi elrendezése visszaállt.
+Changes in version 1.8:
+- Smart cut selection moved into a pop-up dialog shown when starting export, containing two described options; the Editor's previous layout was restored.
 
-Változások az 1.7-es verzióban:
-  * Kísérleti Smart cut az Editor exportjaihoz: H.264 MPEG-TS/MTS/M2TS esetén az IDR-ek közti közép stream copy, a szélek libx264 újrakódolás; a hangsáv egyben kódolódik újra. Nem garantált az eredeti SPS/PPS teljes egyezése.
+Changes in version 1.7:
+- Experimental Smart cut for Editor exports: for H.264 MPEG-TS/MTS/M2TS, stream copy for the middle between IDRs, libx264 re-encoding for the edges; the audio track is re-encoded in one pass. Full match of the original SPS/PPS is not guaranteed.
 
-Változások az 1.6-os verzióban:
-  * "→ Kijelöltek az Átalakításra": ha nincs szakasz és nincs A–B jelölés, az EGÉSZ fájl kerül az Átalakítás listára.
-  * Átalakítás / pontos vágás: a forrásfájl kiválasztásakor a Videó és Hang mezők azonnal kitöltődnek a fájl saját
-    adataival (kodek, bitráta, méret, fps, pix_fmt, csatorna, Hz, konténer) - ffprobe kell hozzá; kézzel módosíthatók.
-  * ÖSSZEFŰZÉS JAVÍTÁS (Átalakítás fül, Szerkesztő export): újrakódolásnál a szakaszok vágása és egybefűzése
-    EGY ffmpeg-menetben történik (trim/atrim + concat szűrő, egyetlen kódoló). Korábban minden szakasz külön
-    fájlba készült, majd a concat demuxer másolással fűzte össze: a darabok kép- és hanghossza eltért
-    (AAC-előfutás, kockahatár), ezért az illesztéseknél a hang előbb indult, mint a kép, vagy megakadt a kép.
-    Most a szakaszok azonos kocka/mp-re, méretre, képarányra, mintavételre kerülnek, a kép és a hang pontosan
-    a szakasz hosszára van vágva, és az időbélyegek folytonosak. A vágás nem bemeneti keresésre épül (az
-    MPEG-TS / M2TS fájloknál nem kocka-pontos), hanem a szűrőben történik. Másolásnál (copy) a régi módszer marad.
+Changes in version 1.6:
+- "→ Selected to Convert": if there are no segments and no A–B markers, the ENTIRE file is added to the Convert list.
+- Convert / accurate trim: when selecting a source file, the Video and Audio fields are immediately populated with the file's own
+    data (codec, bitrate, size, fps, pix_fmt, channels, Hz, container) - requires ffprobe; can be edited manually.
+- JOIN FIX (Convert tab, Editor export): when re-encoding, trimming and joining segments happens in
+    ONE ffmpeg pass (trim/atrim + concat filter, single encoder). Previously each segment was written to a separate
+    file, then joined by the concat demuxer with stream copy: the video and audio lengths of the pieces differed
+    (AAC preroll, frame boundary), so at joins audio started before video or video stuttered.
+    Now segments are brought to identical fps, size, aspect ratio, sample rate, video and audio are trimmed
+    precisely to the segment length, and timestamps are continuous. Trimming does not rely on input seeking (not
+    frame-accurate on MPEG-TS / M2TS files), but happens in the filter. For stream copy (copy), the old method remains.
 
-Változások az 1.5-ös verzióban:
-  * KÉPEFFEKTEK: a Szerkesztőből a "→ Kijelöltek a Képeffektekre" gombbal külön ablak nyílik (efekt.py), élő
-    előnézettel (átméretezés, körbevágás, forgatás, deinterlace, fény/árnyék/szín, élesség, zajszűrés,
-    VapourSynth, egyéni -vf). Szakaszonként külön beállítás; a "Kimenet" gomb az Átalakítás fül listájára viszi
-    a szakaszokat a szűrőlánccal együtt. Az efekt.py nélkül a modul a régi módon működik.
+Changes in version 1.5:
+- VIDEO EFFECTS: from the Editor, the "→ Selected to Video Effects" button opens a separate window (efekt.py), with live
+    preview (resize, crop, rotate, deinterlace, brightness/shadow/color, sharpen, noise reduction,
+    VapourSynth, custom -vf). Separate settings per segment; the "Output" button sends the segments along with
+    the filter chain to the Convert tab list. Without efekt.py, the module works the old way.
 
-Változások az 1.4-es verzióban:
-  * Konténer választó az Átalakítás fülön: az FFmpeg saját "-formats" listájából (amit a build ki tud írni).
-  * Saját beállítás-minták mentése / törlése (★ jelöléssel, a ~/.lvt_ffmpeg.json fájlba).
-  * Az "Előnézet / vágási pont" fül kikerült (a Szerkesztő kiváltja).
-  * Licenc-figyelmeztető ablak (görgetés + OK) a megnyitás előtt.
+Changes in version 1.4:
+- Container selector on the Convert tab: from FFmpeg's own "-formats" list (which the build can output).
+- Saving / deleting custom presets (marked with ★, to the ~/.lvt_ffmpeg.json file).
+- The "Preview / cut point" tab was removed (replaced by the Editor).
+- License warning dialog (scroll + OK) before opening.
 
-Változások a 1.3-as verzióban:
-  * A hang ffplay-be írása valós idejű ütemezésű (csendes előfutással), a kép a hang TÉNYLEGES indulási
-    pillanatához van kötve; "Szinkron-teszt" gomb (villanás+sípolás) a gép saját hangkésésének beállításához;
-    a "Hang–kép igazítás" mező értéke megmarad; az fps szűrő start_time=0, hogy a késve induló képfolyam
-    eltérése is látszódjon.
-  * Élő lejátszás - hang/kép szinkron JAVÍTÁS (MKV, M2TS): a hangot az ffmpeg dekódolja ugyanazzal a pontos
-    kereséssel (-ss), mint a képet, és az ffplay-nek csak a kész hangot adjuk át (stdin). Az ffplay indulási
-    késését az AUDIO_LAT állandó kompenzálja, finomhangolás: "Hang–kép igazítás (ms)" mező.
+Changes in version 1.3:
+- Writing audio to ffplay uses real-time pacing (with silent preroll), video is tied to the audio's ACTUAL start
+    moment; "Sync test" button (flash+beep) for setting the machine's own audio latency;
+    the "Audio–video sync" field value is preserved; fps filter has start_time=0 so the offset of a late-starting
+    video stream is also visible.
+- Live playback - audio/video sync FIX (MKV, M2TS): ffmpeg decodes audio using the same accurate
+    seek (-ss) as video, and we pass only the resulting audio to ffplay (stdin). ffplay's startup
+    delay is compensated by the AUDIO_LAT constant, fine-tuning: "Audio–video sync (ms)" field.
 
-Változások a 1.2-es verzióban:
-  * Élő lejátszás: a közös indítási pillanatot a TÉNYLEGESEN megérkezett első képkockánál rögzítjük.
-  * Szerkesztő elrendezés: induláskor az időszalag a minimális magasságán jelenik meg.
+Changes in version 1.2:
+- Live playback: the common start moment is anchored at the ACTUALLY arrived first video frame.
+- Editor layout: on startup, the timeline appears at its minimum height.
 """
 import base64
 import bisect
