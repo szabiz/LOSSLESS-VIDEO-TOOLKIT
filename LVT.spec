@@ -23,6 +23,7 @@ a = Analysis(
     # a modulokat kivétel nélkül egyszerű import-utasítások hívják (try / függvényen belül is),
     # de a biztonság kedvéért kifejezetten felsoroljuk őket
     hiddenimports=['lvt_cutter', 'lvt_mp4', 'lvt_smartcut', 'lvt_iframe', 'lvt_ffmpeg', 'lvt_analyzer',
+                   'lvt_multitrack',
                    'efekt', 'efekt_vs', 'vs_bridge', 'vs_code', 'vs_env', 'vs_meta', 'vs_pyscan', 'vs_render'],
     hookspath=[],
     runtime_hooks=[],
