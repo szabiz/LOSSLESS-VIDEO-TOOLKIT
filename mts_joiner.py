@@ -4,7 +4,7 @@
 # SPDX-FileCopyrightText: 2026 szabiz <szabiz@yahoo.com>
 # Copyright (c) 2026 szabiz <szabiz@yahoo.com>
 """
-Lossless Video Toolkit 1.1 - veszteségmentes videó összefűző, kinyerő
+Lossless Video Toolkit 2.0 - veszteségmentes videó összefűző, kinyerő
 ===========================================================
 Az összefűző és kinyerő rész csak a Python standard könyvtárát használja (tkinter, struct, threading).
 A további modulok (vágó, FFmpeg-ablak, képeffektek, elemző) a külső FFmpeg-et és az opcionális VapourSynth-et
@@ -75,7 +75,7 @@ _U32 = struct.Struct(">I")
 
 # ------------------------------------------------- verzió / licenc / nyelv --
 
-__version__ = "1.1"
+__version__ = "2.0"
 # LVT-PATCH: icon+cutter v1
 AUTHOR = "szabiz"      # a szerzői jogi tulajdonos (Névjegy, Jogi és Licenc fül, MIT-szöveg)
 AUTHOR_EMAIL = "szabiz@yahoo.com"
@@ -122,7 +122,7 @@ SOFTWARE.
 
 _STR = {
     "hu": {
-        "title": "Lossless Video Toolkit 1.1 – veszteségmentes videó összefűző",
+        "title": "Lossless Video Toolkit 2.0 – veszteségmentes videó összefűző",
         "err_sync_k": "Szinkronvesztés a(z) %d. csomagnál (sérült fájl?)",
         "err_sync_file": "Szinkronvesztés a(z) %s fájlban",
         "err_small": "Túl kicsi fájl",
@@ -178,7 +178,7 @@ _STR = {
         "tab_comp": "Komponensek", "b_close": "Bezár",
     },
     "en": {
-        "title": "Lossless Video Toolkit 1.1 – lossless video joiner, muxer, demuxer",
+        "title": "Lossless Video Toolkit 2.0 – lossless video joiner, muxer, demuxer",
         "err_sync_k": "Sync lost at packet %d (damaged file?)",
         "err_sync_file": "Sync lost in file %s",
         "err_small": "File is too small",
@@ -212,7 +212,7 @@ _STR = {
         "l_audio": "   audio (PID 0x%X) at the seam: %+.1f ms, dropped PES: %d",
         "l_pcr": "   PCR jump at the seam (%+.1f ms) – discontinuity flag set",
         "l_done": "Done: %s",
-        "cli_desc": "Lossless Video Toolkit 1.1",
+        "cli_desc": "Lossless Video Toolkit 2.0",
         "b_add": "Add files…", "b_folder": "Add folder…",
         "b_remove": "Remove", "b_up": "▲ Up", "b_down": "▼ Down",
         "b_sort": "Sort by name", "b_clear": "Clear list",
@@ -1151,10 +1151,10 @@ _LSTR = {
             "Használati útmutató: Súgó gomb vagy F1.\n\n"
             "Soli Deo Gloria"),
         "comp_text": (
-            "A program saját, eredeti kód (MIT licenc), és nem tartalmaz harmadik féltől származó kódot, könyvtárat vagy adatfájlt. Több fájlból áll: az összefűző és kinyerő (mts_joiner.py), a vágó és a Smart Cut (lvt_cutter.py, lvt_mp4.py, lvt_smartcut.py, lvt_iframe.py), az FFmpeg-ablak (lvt_ffmpeg.py), a képeffektek és a VapourSynth-támogatás (efekt.py, efekt_vs.py, vs_*.py), valamint az elemző (lvt_analyzer.py).\n\n"
+            "A program saját, eredeti kód (MIT licenc), és nem tartalmaz harmadik féltől származó kódot, könyvtárat vagy adatfájlt. Több fájlból áll: az összefűző és kinyerő (mts_joiner.py), a vágó és a Smart Cut (lvt_cutter.py, lvt_mp4.py, lvt_smartcut.py, lvt_iframe.py), az FFmpeg-ablak és a Többsávos vágó (lvt_ffmpeg.py, lvt_multitrack.py), a képeffektek és a VapourSynth-támogatás (efekt.py, efekt_vs.py, vs_*.py), valamint az elemző (lvt_analyzer.py).\n\n"
             "Futtatókörnyezet (nem része a programnak, a Python telepítéssel érkezik):\n  • Python és szabványos könyvtára – Python Software Foundation License\n  • Tkinter / Tcl/Tk (grafikus felület) – Tcl/Tk License (BSD-típusú)\n\n"
-            "Külső programok és könyvtárak. A program NEM tartalmazza, nem csomagolja és nem tölti le őket; a felhasználó telepíti őket, és rájuk a saját licencük vonatkozik, nem a program MIT-licence:\n  • FFmpeg, ffprobe, ffplay – a Smart Cut, az FFmpeg-ablak, a képeffektek és az elemző külső ellenőrzése használja. Csak különálló programként, parancssorból indul. A licenc a buildtől függően LGPL vagy GPL: https://ffmpeg.org/legal.html\n  • VapourSynth (vspipe), pluginjai és Python-szkriptjei (pl. havsfunc, QTGMC és függőségei) – csak akkor, ha a felhasználó bekapcsolja a VapourSynth-támogatást. A program a felhasználó által megadott mappából tölti be őket, nem másolja és nem módosítja. A pluginok licencei eltérők. A pluginok és Python-modulok vizsgálata idegen kódot futtat, ezért csak megbízható mappát vizsgálj.\n  • Pillow (PIL) – nem kötelező; ha telepítve van, a képeffektek előnézete használja (HPND licenc).\n\n"
-            "Ha a programot Python nélkül, becsomagolt (pl. PyInstaller-es) formában terjeszted, a csomagba kerülő futtatókörnyezet licencszövegeit is mellékelned kell (a Python licence és a benne lévő komponensek – pl. zlib, Tcl/Tk – saját licencei; ezek a Python telepítésének LICENSE.txt fájljában találhatók). Forráskódként (.py) terjesztve erre nincs szükség. Az FFmpeg-et és a VapourSynth-et ne csomagold a programhoz, hacsak azok licencfeltételeit külön, önállóan nem teljesíted.\n\n"
+            "Külső programok és könyvtárak. A program NEM tartalmazza, nem csomagolja és nem tölti le őket; a felhasználó telepíti őket, és rájuk a saját licencük vonatkozik, nem a program MIT-licence:\n  • FFmpeg, ffprobe, ffplay – a Smart Cut, az FFmpeg-ablak, a képeffektek és az elemző külső ellenőrzése használja. Csak különálló programként, parancssorból indul. A licenc a buildtől függően LGPL vagy GPL: https://ffmpeg.org/legal.html\n  • VapourSynth (vspipe), pluginjai és Python-szkriptjei (pl. havsfunc, QTGMC és függőségei) – csak akkor, ha a felhasználó bekapcsolja a VapourSynth-támogatást. A program a felhasználó által megadott mappából tölti be őket, nem másolja és nem módosítja. A pluginok licencei eltérők. A pluginok és Python-modulok vizsgálata idegen kódot futtat, ezért csak megbízható mappát vizsgálj.\n  • Pillow (PIL) – nem kötelező; ha telepítve van, a képeffektek és a Többsávos vágó előnézete használja a gyorsabb, simább képmegjelenítéshez (MIT-CMU licenc, engedékeny; a licencszövege a licenses mappában mellékelve van, lásd THIRD_PARTY_NOTICES.txt). Nélküle is minden működik.\n\n"
+            "Ha a programot Python nélkül, becsomagolt (pl. PyInstaller-es) formában terjeszted, a csomagba kerülő futtatókörnyezet licencszövegeit is mellékelned kell (a Python licence és a benne lévő komponensek – pl. zlib, Tcl/Tk – saját licencei; ezek a Python telepítésének LICENSE.txt fájljában találhatók; ha a Pillow is beleépül a csomagba, annak licencszövegét (MIT-CMU) is mellékeld). Forráskódként (.py) terjesztve erre nincs szükség. Az FFmpeg-et és a VapourSynth-et ne csomagold a programhoz, hacsak azok licencfeltételeit külön, önállóan nem teljesíted.\n\n"
             "Nyilvános specifikációk, amelyek alapján az összefűző és kinyerő kódja készült (kód nem lett átvéve):\n  • ISO/IEC 13818-1 | ITU-T H.222.0 – MPEG-2 Transport Stream és Program Stream\n  • ISO/IEC 11172-1/-2/-3 és 13818-2 – MPEG-1/2 rendszer-, videó- és hangfejlécek\n  • DVD-Video fájlok (VOB, NAV-csomag) nyilvánosan dokumentált szerkezete\n  • ISO/IEC 14496-12 – ISO Base Media File Format (MP4/MOV)\n  • RFC 8794 (EBML), RFC 9559 (Matroska / WebM)\n  • ITU-T H.264 – az SPS (profil, felbontás) beolvasása\n  • ATSC A/52 – az AC-3 fejléc beolvasása\n  • ISO/IEC 13818-7 / 14496-3 – AAC ADTS fejléc, ISO/IEC 11172-3 – MP3 / MP2 keretfejléc\n  • RFC 3533 (Ogg), RFC 7845 (Ogg Opus), RFC 6716 (Opus)\n\n"
             "Nem használt és nem mellékelt programok: eac3to, tsMuxeR. A korábbi batch-megoldás az eac3to-ra és a tsMuxeR-re épült; ez a program önálló, ezek licencei rá nem vonatkoznak.\n\n"
             "Az összefűző és a kinyerő nem dekódol és nem kódol: az adatfolyam csomagjait változatlanul másolja. A külső FFmpeg-et használó modulok (pl. Smart Cut, FFmpeg-ablak) kódolhatnak és dekódolhatnak, de ezt maga az FFmpeg végzi, különálló programként.\n\n"
@@ -1162,18 +1162,18 @@ _LSTR = {
         ),
         "legal_text": (
             "JOGI TUDNIVALÓK\n\n"
-            "Szerzői jog és licenc\nAz Lossless Video Toolkit 1.1 v%s szerzői jogi tulajdonosa: %s (Copyright (c) %s %s). A program az MIT licenc alatt szabadon használható, másolható, módosítható és terjeszthető. A licenc teljes szövegét – a szerzői jogi megjegyzéssel együtt – minden másolathoz vagy lényeges részéhez mellékelni kell (lásd a Licenc fület).\n\n"
+            "Szerzői jog és licenc\nAz Lossless Video Toolkit 2.0 v%s szerzői jogi tulajdonosa: %s (Copyright (c) %s %s). A program az MIT licenc alatt szabadon használható, másolható, módosítható és terjeszthető. A licenc teljes szövegét – a szerzői jogi megjegyzéssel együtt – minden másolathoz vagy lényeges részéhez mellékelni kell (lásd a Licenc fület).\n\n"
             "Garancia és felelősség\nA program „ahogy van” (AS IS) készült, kifejezett vagy hallgatólagos garancia nélkül. A szerző nem felel a program használatából eredő kárért vagy adatvesztésért. A program úgy készült, hogy a forrásfájlokat ne módosítsa, a kimenetet pedig új fájlba írja – fontos felvételekről ettől függetlenül mindig tarts másolatot.\n\n"
             "Tartalom és jogosultság\nA programot csak olyan felvételekkel használd, amelyekhez jogod van (saját felvétel, vagy a jogtulajdonos engedélye). A program nem kerüli meg a másolásvédelmet és nem fejt vissza titkosítást: a titkosított / másolásvédett tartalmat elutasítja (pl. DRM-es MP4-sáv, titkosított MPEG-PS). A felhasználó felel azért, hogy a használata megfeleljen a hatályos jogszabályoknak és a jogtulajdonosok feltételeinek.\n\n"
             "Szabványok és szabadalmak\nAz összefűző és a kinyerő saját kód, nyilvános műszaki specifikációk alapján készült (lásd a Komponensek fület); nem kódol és nem dekódol videót vagy hangot, csak az adatfolyam csomagjait másolja, és az időbélyegeket, számlálókat írja át. A Smart Cut, az FFmpeg-ablak, a képeffektek és az elemző külső FFmpeg-et indíthat, amely kódol és dekódol. A videó- és hangkodekekhez (pl. H.264/AVC, MPEG-2, AC-3, AAC, MP3, Opus) kapcsolódó szabadalmi és licenckérdések jellemzően a kodeket megvalósító termékek gyártóit és használóit érintik. Ha a programot kereskedelmi termék részeként terjeszted, kérj jogi tanácsot.\n\n"
             "Idézett szöveg\nA programban egy rövid bibliai idézet is szerepel a forrás megjelölésével. A magyar szöveg Károli Gáspár fordítása (közkincs), az angol a King James Version (köztulajdon). Az idézett szövegekre nem a program MIT-licence vonatkozik: jogaik a megfelelő jogtulajdonosokat illetik.\n\n"
             "Védjegyek\nAz AVCHD a Panasonic Corporation és a Sony Corporation védjegye. A programban említett egyéb terméknevek, formátumnevek és védjegyek (pl. Dolby, DVD, MPEG, Matroska, Python, FFmpeg, VapourSynth, StaxRip) a jogos tulajdonosaiké. Említésük kizárólag a kompatibilitás megjelölésére szolgál; a programnak nincs kapcsolata e tulajdonosokkal, és ők nem támogatják vagy hagyják jóvá.\n\n"
-            "Adatkezelés\nA program maga nem kezdeményez hálózati kapcsolatot, és nem gyűjt, nem küld adatot. Egyetlen helyen nyit külső hivatkozást: az FFmpeg-licencablak „Licenc megnyitása a böngészőben” gombja az alapértelmezett böngészőben megnyitja az ffmpeg.org/legal.html oldalt.\nHelyben, a gépeden ezeket írja: ~/.mts_joiner.cfg (a kiválasztott nyelv kódja); ~/.lvt_ffmpeg.json (az FFmpeg-modul beállításai: az ffmpeg / ffprobe / ffplay útvonala, mentett minták); ~/.lossless_video_toolkit (ikon-gyorsítótár); ~/efekt_vs_lanc (a VapourSynth-szűrőlánc generált szkriptjei és gyorsítótára); a program mappájában az efekt_naplo.txt diagnosztikai napló (fájl- és mappaneveket, útvonalakat tartalmazhat; sehova nem küldi el), és a lvt_ffmpeg_licenc.txt jelzőfájl (az FFmpeg-figyelmeztetés elfogadását jelzi); az operációs rendszer ideiglenes mappájában lvt_ előtagú ideiglenes fájlokat, amelyeket használat után igyekszik törölni.\n\n"
+            "Adatkezelés\nA program maga nem kezdeményez hálózati kapcsolatot, és nem gyűjt, nem küld adatot. Egyetlen helyen nyit külső hivatkozást: az FFmpeg-licencablak „Licenc megnyitása a böngészőben” gombja az alapértelmezett böngészőben megnyitja az ffmpeg.org/legal.html oldalt.\nHelyben, a gépeden ezeket írja: ~/.mts_joiner.cfg (a kiválasztott nyelv kódja); ~/.lvt_ffmpeg.json (az FFmpeg-modul beállításai: az ffmpeg / ffprobe / ffplay útvonala, mentett minták); ~/.lvt_multitrack_autosave.json (a Többsávos vágó projektjének automatikus mentése: klipek, fájlútvonalak, időzítések, effektek; a következő indításkor visszaáll); ~/.lossless_video_toolkit (ikon-gyorsítótár); ~/efekt_vs_lanc (a VapourSynth-szűrőlánc generált szkriptjei és gyorsítótára); a program mappájában az efekt_naplo.txt diagnosztikai napló (fájl- és mappaneveket, útvonalakat tartalmazhat; sehova nem küldi el), és a lvt_ffmpeg_licenc.txt jelzőfájl (az FFmpeg-figyelmeztetés elfogadását jelzi); az operációs rendszer ideiglenes mappájában lvt_ előtagú ideiglenes fájlokat, amelyeket használat után igyekszik törölni.\n\n"
             "Ez a tájékoztató nem minősül jogi tanácsnak."
         ),
     },
     "en": {
-        "b_help": "Help", "help_title": "Help – Lossless Video Toolkit 1.1", "tab_legal": "Legal",
+        "b_help": "Help", "help_title": "Help – Lossless Video Toolkit 2.0", "tab_legal": "Legal",
         "hl_E": "ERROR", "hl_W": "WARNING", "hl_R": "RED", "hl_Y": "YELLOW",
         "about_text": (
             "Lossless Video Toolkit v%s\n\n"
@@ -1185,10 +1185,10 @@ _LSTR = {
             "User guide: Help button or F1.\n\n"
             "Soli Deo Gloria"),
         "comp_text": (
-            "The program is original code (MIT License) and contains no third-party code, libraries or data files. It consists of several files: the joiner / extractor (mts_joiner.py), the cutter and Smart Cut (lvt_cutter.py, lvt_mp4.py, lvt_smartcut.py, lvt_iframe.py), the FFmpeg window (lvt_ffmpeg.py), the image effects and VapourSynth support (efekt.py, efekt_vs.py, vs_*.py) and the analyzer (lvt_analyzer.py).\n\n"
+            "The program is original code (MIT License) and contains no third-party code, libraries or data files. It consists of several files: the joiner / extractor (mts_joiner.py), the cutter and Smart Cut (lvt_cutter.py, lvt_mp4.py, lvt_smartcut.py, lvt_iframe.py), the FFmpeg window and the Multitrack editor (lvt_ffmpeg.py, lvt_multitrack.py), the image effects and VapourSynth support (efekt.py, efekt_vs.py, vs_*.py) and the analyzer (lvt_analyzer.py).\n\n"
             "Runtime (not part of the program, supplied by the Python installation):\n  • Python and its standard library – Python Software Foundation License\n  • Tkinter / Tcl/Tk (graphical interface) – Tcl/Tk License (BSD-style)\n\n"
-            "External programs and libraries. The program does NOT include, bundle or download them; the user installs them, and they are covered by their own licenses, not by this program's MIT License:\n  • FFmpeg, ffprobe, ffplay – used by Smart Cut, the FFmpeg window, the image effects and the analyzer's external check. They are only started as separate command-line programs. The license is LGPL or GPL depending on the build: https://ffmpeg.org/legal.html\n  • VapourSynth (vspipe), its plugins and Python scripts (e.g. havsfunc, QTGMC and its dependencies) – only if the user turns on VapourSynth support. The program loads them from the folder the user specifies and does not copy or modify them. Plugin licenses differ. Scanning plugins and Python modules runs third-party code, so scan only trusted folders.\n  • Pillow (PIL) – optional; if installed, the image-effects preview uses it (HPND license).\n\n"
-            "If you distribute the program bundled without a separate Python (e.g. built with PyInstaller), you must also include the license texts of the bundled runtime (the Python license and the licenses of its components, e.g. zlib and Tcl/Tk – they are in the LICENSE.txt of your Python installation). Distributing the plain source (.py) does not require this. Do not bundle FFmpeg or VapourSynth with the program unless you separately fulfil their license terms.\n\n"
+            "External programs and libraries. The program does NOT include, bundle or download them; the user installs them, and they are covered by their own licenses, not by this program's MIT License:\n  • FFmpeg, ffprobe, ffplay – used by Smart Cut, the FFmpeg window, the image effects and the analyzer's external check. They are only started as separate command-line programs. The license is LGPL or GPL depending on the build: https://ffmpeg.org/legal.html\n  • VapourSynth (vspipe), its plugins and Python scripts (e.g. havsfunc, QTGMC and its dependencies) – only if the user turns on VapourSynth support. The program loads them from the folder the user specifies and does not copy or modify them. Plugin licenses differ. Scanning plugins and Python modules runs third-party code, so scan only trusted folders.\n  • Pillow (PIL) – optional; if installed, the image-effects and Multitrack editor previews use it for faster, smoother picture display (MIT-CMU license, permissive; its license text is included in the licenses folder, see THIRD_PARTY_NOTICES.txt). Everything works without it.\n\n"
+            "If you distribute the program bundled without a separate Python (e.g. built with PyInstaller), you must also include the license texts of the bundled runtime (the Python license and the licenses of its components, e.g. zlib and Tcl/Tk – they are in the LICENSE.txt of your Python installation; if Pillow gets bundled too, include its license text (MIT-CMU) as well). Distributing the plain source (.py) does not require this. Do not bundle FFmpeg or VapourSynth with the program unless you separately fulfil their license terms.\n\n"
             "Public specifications the joiner / extractor code was written from (no code was copied):\n  • ISO/IEC 13818-1 | ITU-T H.222.0 – MPEG-2 Transport Stream and Program Stream\n  • ISO/IEC 11172-1/-2/-3 and 13818-2 – MPEG-1/2 system, video and audio headers\n  • Publicly documented structure of DVD-Video files (VOB, NAV packs)\n  • ISO/IEC 14496-12 – ISO Base Media File Format (MP4/MOV)\n  • RFC 8794 (EBML), RFC 9559 (Matroska / WebM)\n  • ITU-T H.264 – reading the SPS (profile, resolution)\n  • ATSC A/52 – reading the AC-3 header\n  • ISO/IEC 13818-7 / 14496-3 – AAC ADTS header, ISO/IEC 11172-3 – MP3 / MP2 frame header\n  • RFC 3533 (Ogg), RFC 7845 (Ogg Opus), RFC 6716 (Opus)\n\n"
             "Not used and not included: eac3to, tsMuxeR. The earlier batch solution was built on eac3to and tsMuxeR; this program is self-contained and their licenses do not apply to it.\n\n"
             "The joiner and the extractor neither decode nor encode: they copy the packets of the stream unchanged. The modules that use the external FFmpeg (e.g. Smart Cut, the FFmpeg window) may encode and decode, but that is done by FFmpeg itself, as a separate program.\n\n"
@@ -1202,7 +1202,7 @@ _LSTR = {
             "Standards and patents\nThe joiner and the extractor are original code written from public technical specifications (see the Components tab); they neither encode nor decode video or audio, they only copy the packets of the stream and rewrite timestamps and counters. Smart Cut, the FFmpeg window, the image effects and the analyzer may start an external FFmpeg, which does encode and decode. Patent and licensing questions about video and audio codecs (e.g. H.264/AVC, MPEG-2, AC-3, AAC, MP3, Opus) typically concern the makers and users of products that implement those codecs. If you distribute the program as part of a commercial product, seek legal advice.\n\n"
             "Quoted text\nThe program also contains one short Bible quotation, with its source indicated. The Hungarian text is a short quotation from the Károli Gáspár translation (public domain), the English one is from the King James Version (public domain). The quoted texts are not covered by the program's MIT License: their rights belong to the respective rights holders.\n\n"
             "Trademarks\nAVCHD is a trademark of Panasonic Corporation and Sony Corporation. Other product names, format names and trademarks mentioned in the program (e.g. Dolby, DVD, MPEG, Matroska, Python, FFmpeg, VapourSynth, StaxRip) belong to their respective owners. They are mentioned only to indicate compatibility; the program is not affiliated with, endorsed or approved by these owners.\n\n"
-            "Privacy\nThe program itself initiates no network connections and collects or sends no data. It opens an external link in one place only: the \"Open license in browser\" button of the FFmpeg license window opens ffmpeg.org/legal.html in your default browser.\nIt writes these files locally, on your computer: ~/.mts_joiner.cfg (the selected language code); ~/.lvt_ffmpeg.json (settings of the FFmpeg module: the paths of ffmpeg / ffprobe / ffplay, saved presets); ~/.lossless_video_toolkit (icon cache); ~/efekt_vs_lanc (generated scripts and cache of the VapourSynth filter chain); in the program folder the efekt_naplo.txt diagnostic log (it may contain file names, folder names and paths; it is never sent anywhere) and the lvt_ffmpeg_licenc.txt marker file (it records that the FFmpeg notice was accepted); and temporary files with the lvt_ prefix in the operating system's temp folder, which it tries to delete after use.\n\n"
+            "Privacy\nThe program itself initiates no network connections and collects or sends no data. It opens an external link in one place only: the \"Open license in browser\" button of the FFmpeg license window opens ffmpeg.org/legal.html in your default browser.\nIt writes these files locally, on your computer: ~/.mts_joiner.cfg (the selected language code); ~/.lvt_ffmpeg.json (settings of the FFmpeg module: the paths of ffmpeg / ffprobe / ffplay, saved presets); ~/.lvt_multitrack_autosave.json (automatic save of the Multitrack editor project: clips, file paths, timings, effects; it is restored at the next start); ~/.lossless_video_toolkit (icon cache); ~/efekt_vs_lanc (generated scripts and cache of the VapourSynth filter chain); in the program folder the efekt_naplo.txt diagnostic log (it may contain file names, folder names and paths; it is never sent anywhere) and the lvt_ffmpeg_licenc.txt marker file (it records that the FFmpeg notice was accepted); and temporary files with the lvt_ prefix in the operating system's temp folder, which it tries to delete after use.\n\n"
             "This notice is not legal advice."
         ),
     },
@@ -1332,7 +1332,7 @@ _VCAT = {
 _HELP = {
     "hu": [
         ("Első lépések", """## Mire való a program?
-Az Lossless Video Toolkit 1.1 több videófájlt fűz össze egyetlen folyamatos fájllá újrakódolás nélkül. Tipikus eset: a kamera a hosszú felvételt a fájlrendszer méretkorlátja miatt (pl. 4 GB) több fájlra darabolta, és ezeket szeretnéd visszaegyesíteni. A kép- és hangadat bájtra azonosan másolódik, ezért nincs minőségromlás; a program csak az időbélyegeket és a számlálókat számolja újra, hogy a lejátszó egyetlen folyamatos felvételnek lássa.
+Az Lossless Video Toolkit 2.0 több videófájlt fűz össze egyetlen folyamatos fájllá újrakódolás nélkül. Tipikus eset: a kamera a hosszú felvételt a fájlrendszer méretkorlátja miatt (pl. 4 GB) több fájlra darabolta, és ezeket szeretnéd visszaegyesíteni. A kép- és hangadat bájtra azonosan másolódik, ezért nincs minőségromlás; a program csak az időbélyegeket és a számlálókat számolja újra, hogy a lejátszó egyetlen folyamatos felvételnek lássa.
 
 ## Támogatott formátumok
 - AVCHD / MPEG-TS: .mts, .m2ts, .ts – a legteljesebb támogatás (H.264 videó, AC-3 hang)
@@ -1504,11 +1504,11 @@ Ellenőrizd, hogy a fájl az előző bejelölt sor mögött áll-e, és hogy nin
 Elsősorban a háttértár sebességétől függ: a program a forrást egyszer végigolvassa és a kimenetet kiírja, majd (ellenőrzéssel) visszaolvassa. Az ellenőrzés kihagyható, de nem ajánlott.
 
 ### Hol tárol beállítást a program?
-Az összefűző a kiválasztott nyelv kódját a ~/.mts_joiner.cfg fájlba menti. A további modulok (FFmpeg-ablak, képeffektek) is írnak helyi beállításokat és naplót; a pontos lista a Jogi fül Adatkezelés részében van. A program nem kezdeményez hálózati kapcsolatot, és adatot nem gyűjt."""),
+Az összefűző a kiválasztott nyelv kódját a ~/.mts_joiner.cfg fájlba menti. A további modulok (FFmpeg-ablak, Többsávos vágó, képeffektek) is írnak helyi beállításokat és naplót; a pontos lista a Jogi fül Adatkezelés részében van. A program nem kezdeményez hálózati kapcsolatot, és adatot nem gyűjt."""),
     ],
     "en": [
         ("Getting started", """## What is this program for?
-Lossless Video Toolkit 1.1 joins several video files into one continuous file without re-encoding. Typical case: your camera split a long recording into several files because of the file-system size limit (e.g. 4 GB), and you want to put them back together. Picture and audio data are copied byte for byte, so there is no quality loss; the program only recalculates timestamps and counters so that a player sees one continuous recording.
+Lossless Video Toolkit 2.0 joins several video files into one continuous file without re-encoding. Typical case: your camera split a long recording into several files because of the file-system size limit (e.g. 4 GB), and you want to put them back together. Picture and audio data are copied byte for byte, so there is no quality loss; the program only recalculates timestamps and counters so that a player sees one continuous recording.
 
 ## Supported formats
 - AVCHD / MPEG-TS: .mts, .m2ts, .ts – the most complete support (H.264 video, AC-3 audio)
@@ -1680,7 +1680,7 @@ Check that the file follows the previous checked row and that the file in betwee
 It mainly depends on the speed of the storage: the program reads the sources once and writes the output, then (with verification) reads it back. Verification can be skipped, but this is not recommended.
 
 ### Where does the program store settings?
-The joiner saves the selected language code in ~/.mts_joiner.cfg. The other modules (FFmpeg window, image effects) also write local settings and a log; the exact list is in the Privacy section of the Legal tab. The program initiates no network connections and collects no data."""),
+The joiner saves the selected language code in ~/.mts_joiner.cfg. The other modules (FFmpeg window, Multitrack editor, image effects) also write local settings and a log; the exact list is in the Privacy section of the Legal tab. The program initiates no network connections and collects no data."""),
     ],
 }
 
@@ -8475,10 +8475,11 @@ def mp4_replace_audio(inf, tid, new_path, out_path, delay_ms=0.0, progress=None,
             return None
         return _box(b"moov", _mp4_rebuild(m, inf.moov_ps, len(m), f_moov))
 
-    use64 = False
-    moov = build_moov(0, False)
+    # 4 GiB feletti adatnál már az elején co64 kell (az stco 32 bites "I" mezője nem fér el)
+    use64 = len(inf.ftyp) + payload + (64 << 20) > 0xFFFFFFFF
+    moov = build_moov(0, use64)
     ps0 = len(inf.ftyp) + len(moov) + len(mdat_hdr)
-    if ps0 + payload > 0xFFFFFFFF:
+    if not use64 and ps0 + payload > 0xFFFFFFFF:
         use64 = True
         moov = build_moov(0, True)
         ps0 = len(inf.ftyp) + len(moov) + len(mdat_hdr)
@@ -10044,7 +10045,7 @@ def run_gui():
 
         def t_add(self):
             paths = filedialog.askopenfilenames(title=tr("t_open_title"), filetypes=[
-                ("TS / MP4 / MKV / audio", "*.mts *.m2ts *.ts *.mp4 *.m4v *.mov *.mkv *.mka *.webm "
+                ("TS / MP4 / MKV / audio", "*.mts *.m2ts *.ts *.mp4 *.m4v *.mov *.m4a *.m4b *.mkv *.mka *.webm *.weba "
                                            "*.ac3 *.eac3 *.aac *.mp2 *.mp3 *.mpa *.opus *.ogg"), ("*", "*.*")])
             have = {os.path.normcase(os.path.abspath(e["path"])) for e in self.t_entries}
             errs = []
@@ -10408,14 +10409,7 @@ def run_gui():
             if not new:
                 return
             self.infos.extend(new)
-            cur = os.path.basename(self.out_var.get())
-            if not cur or cur in ("osszefuzott.m2ts", "osszefuzott.mp4", "osszefuzott.mov",
-                           "osszefuzott.mkv", "osszefuzott.webm", "osszefuzott.mpg",
-                           "osszefuzott.vob", "osszefuzott.mpeg", "osszefuzott.m4a", "osszefuzott.m4b",
-                           "osszefuzott.aac", "osszefuzott.mp3", "osszefuzott.mp2", "osszefuzott.mpa",
-                           "osszefuzott.ac3", "osszefuzott.eac3", "osszefuzott.opus"):
-                first = self.infos[0].path
-                self.out_var.set(os.path.join(os.path.dirname(first), "osszefuzott" + default_out_ext(first)))
+            self._sync_out(new_list=True)
             self.refresh()
 
             def work():
@@ -10424,12 +10418,35 @@ def run_gui():
                     self.q.put(("refresh",))
             threading.Thread(target=work, daemon=True).start()
 
+        def _sync_out(self, new_list=False):
+            """A kimeneti fájl kiterjesztése mindig az első bepipált fájl típusát követi.
+            Az automatikus nevet (osszefuzott, osszefuzott_1, ...) fájl hozzáadásakor teljesen újraképzi;
+            a saját névnek csak a nem illő kiterjesztését cseréli le."""
+            first = next((i.path for i in self.infos if getattr(i, "use", True)), None)
+            if first is None:
+                return
+            want = default_out_ext(first)
+            out = self.out_var.get().strip()
+            stem, ext = os.path.splitext(out)
+            auto = re.match(r"osszefuzott(_\d+)*$", os.path.basename(stem))
+            if not out or (new_list and auto):
+                self.out_var.set(os.path.join(os.path.dirname(first), "osszefuzott" + want))
+                return
+            groups = ((".m2ts", ".ts", ".mts"), (".mp4", ".m4v", ".m4a", ".m4b", ".mov"),
+                      (".mkv", ".mka", ".webm"), (".mpg", ".mpeg", ".mod"))
+            allowed = next((g for g in groups if want in g), (want,))
+            if ext.lower() not in allowed:
+                known = MP4_EXTS + MKV_EXTS + MPG_EXTS + VOB_EXTS + AUD_EXTS + (".m2ts", ".ts", ".mts")
+                # ismeretlen "kiterjesztés" (pl. pont a névben): a nevet megtartjuk, a végére írunk
+                self.out_var.set((stem if ext.lower() in known else out) + want)
+
         def _j_select_all(self, _e=None):
             # Ctrl+A: minden sor kijelölése és minden pipa bekapcsolása
             if self.joining:
                 return "break"
             for inf in self.infos:
                 inf.use = True
+            self._sync_out()
             self.refresh(select=list(range(len(self.infos))))
             return "break"
 
@@ -10453,6 +10470,7 @@ def run_gui():
         def remove_sel(self):
             sel = {int(i) for i in self.tree.selection()}
             self.infos = [x for n, x in enumerate(self.infos) if n not in sel]
+            self._sync_out()
             self.refresh()
 
         def clear(self):
@@ -10469,10 +10487,12 @@ def run_gui():
                 if 0 <= m < len(L) and m not in sel:
                     L[n], L[m] = L[m], L[n]
                     sel[sel.index(n)] = m
+            self._sync_out()
             self.refresh(select=sel)
 
         def sort_names(self):
             self.infos.sort(key=lambda i: natural_key(i.name))
+            self._sync_out()
             self.refresh()
 
         def browse_out(self):
@@ -10534,6 +10554,7 @@ def run_gui():
                 return None
             inf = self.infos[int(iid)]
             inf.use = not getattr(inf, "use", True)
+            self._sync_out()
             self.refresh()
             return "break"
 
@@ -10613,6 +10634,7 @@ def run_gui():
 
         # -- összefűzés --
         def start(self):
+            self._sync_out()
             out = self.out_var.get().strip()
             if not out:
                 messagebox.showwarning(tr("m_noout_t"), tr("m_noout"))
