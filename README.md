@@ -255,18 +255,18 @@ The program is provided "AS IS", without warranty of any kind. Use it only with 
 
 ### Screenshots
 
-!(LVT_1.jpg)
+![](LVT_1.jpg)
 
-!(LVT_2.jpg)
+![](LVT_2.jpg)
 
-!(LVT_3.jpg)
+![](LVT_3.jpg)
 
-!(LVT_4.jpg)
+![](LVT_4.jpg)
 
-!(LVT_5.jpg)
+![](LVT_5.jpg)
 
-!(LVT_6.jpg)
+![](LVT_6.jpg)
 
-!(LVT_7.jpg)
+![](LVT_7.jpg)
 
-!(LVT_8.jpg)
+![](LVT_8.jpg)
