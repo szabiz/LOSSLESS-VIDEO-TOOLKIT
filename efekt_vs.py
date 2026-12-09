@@ -32,7 +32,9 @@ Mit ad:
     vspipe → ffmpeg. Az Átalakítás fülön a kodek, a bitráta (kbit/s) és a konténer továbbra is átírható.
 """
 import copy
+import glob
 import hashlib
+import io
 import json
 import math
 import os
@@ -42,6 +44,8 @@ import secrets
 import subprocess
 import threading
 import time
+import urllib.request
+import zipfile
 
 import vs_bridge as vb
 import vs_code
@@ -512,9 +516,10 @@ def auto_call(it):
         return None, T("önmagában nem használható (más szűrő kimenete kell hozzá)",
                        "cannot be used on its own (needs the output of another filter)")
     vals = item_defaults(it)
+    dflt = known_defaults(it.get("ns"), it.get("fn"), vals)      # a mezőben látható alapértéket adjuk át
     kw = []
     for name, typ, opt in ps[1:]:
-        t = str(vals.get(name, "") or "").strip()
+        t = str(vals.get(name, "") or "").strip() or dflt.get(name, "")
         if not t:
             if not opt:
                 return None, T("hiányzik a kötelező paraméter: %s", "missing required parameter: %s") % name
@@ -702,12 +707,132 @@ def _last_error(lines):
     return pick[-1] if pick else None
 
 
+# ------------------------------------------------------------------ R82+ hordozható (portable) VapourSynth
+# Az R82 portable ZIP-ben nincs vspipe.exe a gyökérben, csak vspipe.bat, ami ide hív tovább:
+#   <mappa>\Lib\site-packages\vapoursynth\vspipe.exe
+# A ZIP Pythont sem tartalmaz: a beágyazott Pythont és a wheel\ mappa csomagját még telepíteni kell.
+# A .bat-ot nem futtatjuk (a cmd.exe elrontaná a & % ^ jeleket a fájlnevekben), hanem a valódi .exe-t hívjuk.
+PY_EMBED_URL = "https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip"
+PY_EMBED_SHA256 = "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
+
+
+def portable_root(path):
+    """A portable mappa, ha a megadott útvonal annak vspipe.bat-ja vagy maga a mappa; egyébként None."""
+    p = str(path or "").strip().strip('"')
+    if not p:
+        return None
+    if os.path.basename(p).lower() == "vspipe.bat" and os.path.isfile(p):
+        return os.path.dirname(os.path.abspath(p))
+    if os.path.isdir(p) and os.path.isfile(os.path.join(p, "vspipe.bat")):
+        return os.path.abspath(p)
+    return None
+
+
+def portable_exe(root):
+    return os.path.join(root, "Lib", "site-packages", "vapoursynth", "vspipe.exe")
+
+
+def _pth_files(root):
+    return [os.path.join(root, n) for n in os.listdir(root) if re.match(r"python3\d+\._pth$", n, re.I)]
+
+
+def _pth_ok(path):
+    with open(path, encoding="utf-8-sig") as fh:
+        lines = [l.strip().replace("/", "\\").lower() for l in fh]
+    return "lib\\site-packages" in lines
+
+
+def portable_ready(root):
+    need = (os.path.join(root, "python.exe"), os.path.join(root, "python3.dll"), portable_exe(root))
+    return all(os.path.isfile(f) for f in need) and all(_pth_ok(f) for f in _pth_files(root))
+
+
+def install_portable(root, say=lambda text: None):
+    """Beágyazott Python + a wheel\\ mappa VapourSynth csomagja a portable mappába. A meglévő Pythont megtartja."""
+    wheels = glob.glob(os.path.join(glob.escape(root), "wheel", "vapoursynth-*win_amd64.whl"))
+    if not wheels:
+        raise RuntimeError(T("Nincs VapourSynth csomag a wheel mappában.", "No VapourSynth package in the wheel folder."))
+    wheel = max(wheels, key=os.path.getmtime)
+    if not os.path.isfile(os.path.join(root, "python.exe")):
+        say(T("Beágyazott Python letöltése (python.org)…", "Downloading embeddable Python (python.org)…"))
+        with urllib.request.urlopen(PY_EMBED_URL, timeout=60) as r:
+            data = r.read()
+        if hashlib.sha256(data).hexdigest() != PY_EMBED_SHA256:
+            raise RuntimeError(T("A letöltött Python ellenőrző összege nem egyezik. Csomagold ki kézzel ide: ",
+                                 "Downloaded Python checksum mismatch. Extract it manually to: ") + root)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            z.extractall(root)
+    say(T("VapourSynth csomag kicsomagolása…", "Unpacking the VapourSynth package…"))
+    site = os.path.join(root, "Lib", "site-packages")
+    os.makedirs(site, exist_ok=True)
+    with zipfile.ZipFile(wheel) as z:
+        z.extractall(site)
+    # a beágyazott Python csak a ._pth fájlban felsorolt mappákból importál
+    for pth in _pth_files(root):
+        if not _pth_ok(pth):
+            with open(pth, encoding="utf-8-sig") as fh:
+                text = fh.read().rstrip()
+            with open(pth, "w", encoding="utf-8") as fh:
+                fh.write(text + "\nLib\\site-packages\nimport site\n")
+    if not portable_ready(root):
+        raise RuntimeError(T("A telepítés hiányos maradt: ", "Installation is incomplete: ") + root)
+
+
+def _install_click(self):
+    raw = self.vs_vspipe.get()
+    root = portable_root(raw)
+    if not root:
+        self.v_envstat.set(T("Előbb válaszd ki a portable mappa vspipe.bat fájlját.",
+                             "First select the vspipe.bat of the portable folder."))
+        return
+    if getattr(self, "_vs_installing", False):
+        return
+    if portable_ready(root):
+        _check(self)
+        return
+    if not self.mb.askyesno("VapourSynth portable",
+                            T("Telepítsem ide a beágyazott Pythont (python.org) és a VapourSynth csomagot?\n\n",
+                              "Install embeddable Python (python.org) and the VapourSynth package here?\n\n") + root,
+                            parent=self.top):
+        return
+    self._vs_installing = True
+
+    def post(fn):
+        self._post(lambda a, b: fn(), None, None)
+
+    def done(err):
+        self._vs_installing = False
+        if not self._ok:
+            return
+        if err:
+            self.v_envstat.set(T("✘ Telepítési hiba: ", "✘ Install error: ") + err)
+        else:
+            _check(self)
+
+    def run():
+        err = None
+        try:
+            install_portable(root, lambda text: post(lambda: self.v_envstat.set(text)))
+        except Exception as e:          # noqa
+            err = str(e)
+        post(lambda: done(err))
+    threading.Thread(target=run, daemon=True).start()
+
+
 def _paths(self):
     """(vspipe útvonal, plugin-mappa) a beállításokból. Hiányzó vspipe esetén RuntimeError."""
     cfg = self.p.cfg
-    vsp = vb.find_vspipe(str(cfg.get("vs_vspipe", "") or "").strip() or None)
+    raw = str(cfg.get("vs_vspipe", "") or "").strip().strip('"')
+    root = portable_root(raw)
+    if root:
+        if not portable_ready(root):
+            raise RuntimeError(T("A portable VapourSynth még nincs telepítve: nyomd meg a „Portable telepítése” gombot.",
+                                 "Portable VapourSynth is not installed yet: press “Install portable”."))
+        vsp = portable_exe(root)
+    else:
+        vsp = vb.find_vspipe(raw or None)
     if not vsp:
-        raise RuntimeError(T("Nincs vspipe.exe megadva (VapourSynth fül).", "No vspipe.exe set (VapourSynth tab)."))
+        raise RuntimeError(T("Nincs vspipe megadva (VapourSynth fül).", "No vspipe set (VapourSynth tab)."))
     plug = str(cfg.get("vs_plugins", "") or "").strip()
     _dep_path(vsp, plug)
     return vsp, plug
@@ -1416,7 +1541,7 @@ def _path_row(self, parent, label, var, dirmode, key):
         if dirmode:
             p = _askdir(self)
         else:
-            p = self.fd.askopenfilename(parent=self.top, filetypes=[("vspipe.exe", "*.exe"), ("*", "*.*")])
+            p = self.fd.askopenfilename(parent=self.top, filetypes=[("vspipe", "vspipe.exe vspipe.bat"), ("*", "*.*")])
         if p:
             var.set(os.path.normpath(p))
     self.ttk.Button(r, text="…", width=3, command=browse, takefocus=False).pack(side="left", padx=2)
@@ -1466,7 +1591,7 @@ def _tab_vs(self, f):
                     "so scan only trusted DLLs. Successful loading does not guarantee every filter configuration."))
     v1 = tk.StringVar(master=self.top, value=str(cfg.get("vs_vspipe", "") or ""))
     self.vs_vspipe = v1
-    _path_row(self, s, T("vspipe.exe", "vspipe.exe"), v1, False, "vs_vspipe")
+    _path_row(self, s, T("vspipe", "vspipe"), v1, False, "vs_vspipe")
     v2 = tk.StringVar(master=self.top, value=str(cfg.get("vs_plugins", "") or ""))
     self.vs_plugins = v2
     _path_row(self, s, T("Pluginmappa", "Plugin folder"), v2, True, "vs_plugins")
@@ -1489,6 +1614,9 @@ def _tab_vs(self, f):
     br.pack(fill="x", pady=2)
     ttk.Button(br, text=T("Környezet ellenőrzése", "Check environment"), command=lambda: _check(self), takefocus=False).pack(side="left")
     ttk.Button(br, text=T("Pluginok vizsgálata / megszakítás", "Scan plugins / cancel"), command=lambda: _cat_load(self, force=True), takefocus=False).pack(side="left", padx=4)
+    br2 = ttk.Frame(s)
+    br2.pack(fill="x", pady=(0, 2))
+    ttk.Button(br2, text=T("Portable telepítése (R82)", "Install portable (R82)"), command=lambda: _install_click(self), takefocus=False).pack(side="left")
     treebox = ttk.LabelFrame(env_page, text=T("Pluginmappa DLL-jelöltjei — a fájl nem feltétlenül VapourSynth-plugin", "DLL candidates — a DLL is not necessarily a VapourSynth plugin"), padding=4)
     treebox.pack(fill="both", expand=True, padx=6, pady=4)
     self.vs_envtree = ttk.Treeview(treebox, columns=("status", "ns", "name", "version", "funcs", "path"), show="headings", height=8)
@@ -1511,9 +1639,11 @@ def _tab_vs(self, f):
                      "First select and check an environment on the “Environment & plugins” tab. Build a filter chain "
                      "here or use your own .vpy file."))
     self.check(sf, "vs_on", T("VapourSynth használata", "Use VapourSynth"))
+    self._vs_onbox = sf.winfo_children()[-1]     # csak saját .vpy módban van hatása
     self.v_vsmode = tk.StringVar(master=self.top, value="file")
     mr = ttk.Frame(sf)
     mr.pack(fill="x", pady=2)
+    self._vs_moderow = mr
     ttk.Label(mr, text=T("Forrás:", "Source:")).pack(side="left")
     for val, hu, en in (("list", "Szűrőlista (automatikus)", "Filter list (auto)"),
                         ("file", "Saját .vpy szkript", "Own .vpy script")):
@@ -1782,6 +1912,16 @@ def _cat_load(self, force=False):
                 seen.add((it[0], it[1]))
                 unique.append(it[:3])
         if not cancel.is_set():
+            # névtér -> DLL térkép: így az előnézet csak a használt szűrők DLL-jeit tölti be
+            builtin = {str(it[0]) for it in (core_items or [])}      # ezek maguktól betöltődnek
+            found = {}
+            for row in rows:
+                for plugin in (row.get("result") or {}).get("plugins") or []:
+                    ns = plugin.get("namespace", "")
+                    if ns and ns not in builtin:
+                        found.setdefault(ns, row["path"])
+            PLUGMAP.clear()
+            PLUGMAP.update(found)
             save_catalog(key, unique)
         report = {"rows": rows, "total": total, "core_error": core_err, "cancelled": cancel.is_set()}
         self._post(lambda a, b, its=unique, rep=report: _cat_done(self, its, rep), None, None)
@@ -2552,6 +2692,49 @@ def _cat_menu(self, uid, btn):
         m.grab_release()
 
 
+# Dokumentált plugin-alapértékek (a VapourSynth szignatúra nem tartalmazza őket).
+# Forrás: github.com/dubhater/vapoursynth-msmoosh, github.com/Hinterwaeldlers/vapoursynth-hqdn3d
+def _meta_defaults(key):
+    """Alapértékek a vs_filters leírásokból (csak zaj-, vonal- és mezőszűrőknél: az átméretezés, vágás stb. leírt
+    értékei kiinduló javaslatok, nem a plugin alapértékei). A képsík-lista (planes) üresen marad."""
+    m = meta_all().get(key)
+    if not m or m["cat"] not in ("noise", "line", "field") or key.startswith(("std.", "resize.")):
+        return {}
+    out = {}
+    for p in m["params"]:
+        if p["type"] != "expr" and p["name"] != "planes":
+            v = p["default"]
+            out[p["name"]] = str(int(v)) if isinstance(v, bool) else str(v)
+    return out
+
+
+def known_defaults(ns, fn, vals):
+    """{paraméter: alapérték szövege}; a hqdn3d származtatott értékei a megadott értékekből számolódnak."""
+    key = "%s.%s" % (ns, fn)
+    if key == "msmoosh.MSharpen":
+        return {"threshold": "6.0", "strength": "39", "mask": "0"}
+    if key == "msmoosh.MSmooth":
+        return {"threshold": "6.0", "strength": "3", "mask": "0"}
+    if key != "hqdn3d.Hqdn3d":
+        return _meta_defaults(key)
+
+    def num(name, dflt):
+        try:
+            return float(str(vals.get(name, "")).strip())
+        except ValueError:
+            return dflt
+    ls = num("lum_spac", 4.0)
+    cs = num("chrom_spac", ls * 0.75)
+    lt = num("lum_tmp", ls * 1.5)
+    ct = num("chrom_tmp", lt * cs / ls if ls else cs * 1.5)
+    try:
+        lap = max(2, int(1 + max(lt, ct)))
+    except (ValueError, OverflowError):
+        lap = 2
+    return {"lum_spac": "4.0", "chrom_spac": "%g" % (ls * 0.75), "lum_tmp": "%g" % (ls * 1.5),
+            "chrom_tmp": "%g" % (lt * cs / ls if ls else cs * 1.5), "restart_lap": str(lap)}
+
+
 def _template_rows(self, fr, it):
     """A nyers, nem dokumentált paramétereket alapból összecsukja; az üres opcionális érték plugin-defaultot jelent."""
     ttk = self.ttk
@@ -2571,6 +2754,11 @@ def _template_rows(self, fr, it):
     box = ttk.LabelFrame(fr, text=T("Haladó paraméterek — üresen hagyva: plugin-alapérték", 
                                     "Advanced parameters — blank means plugin default"), padding=3)
     visible = [False]
+    opened = self.__dict__.setdefault("_vs_open", set())       # a nyitott dobozok újrarajzolás után is nyitva maradnak
+    uid = it["uid"]
+    fields = {}                                                 # név -> (változó, mező)
+    shown = set()                                               # mezők, amelyek csak tájékoztató alapértéket mutatnak
+    busy = [False]
     button = ttk.Button(fr, text=T("Paraméterek megjelenítése (%d)", "Show parameters (%d)") % len(params),
                         takefocus=False)
     button.pack(anchor="w", pady=(0, 3))
@@ -2578,20 +2766,50 @@ def _template_rows(self, fr, it):
         if visible[0]:
             box.pack_forget()
             visible[0] = False
+            opened.discard(uid)
             button.configure(text=T("Paraméterek megjelenítése (%d)", "Show parameters (%d)") % len(params))
         else:
-            box.pack(fill="x", pady=(0, 4))
+            box.pack(fill="x", pady=(0, 4), after=button)      # közvetlenül a saját szűrője alá
             visible[0] = True
+            opened.add(uid)
             button.configure(text=T("Paraméterek elrejtése", "Hide parameters"))
     button.configure(command=toggle)
+
+    def fill_defaults(initial=False):
+        cur = {n: v.get() for n, (v, _e) in fields.items() if n not in shown}
+        dflt = known_defaults(it.get("ns"), it.get("fn"), cur)
+        busy[0] = True              # a kiírt alapérték nem kerül be a beállításokba
+        try:
+            for n, (v, e) in fields.items():
+                if n in dflt and (n in shown or (initial and not v.get())):
+                    shown.add(n)
+                    v.set(dflt[n])
+        finally:
+            busy[0] = False
+
+    def changed(n):
+        if busy[0]:
+            return
+        shown.discard(n)
+        _set_val(self, uid, n, fields[n][0].get())
+        others = [m for m in shown]
+        if others:
+            fill_defaults()
     for name, typ, opt in params:
         r = ttk.Frame(box)
         r.pack(fill="x", pady=1)
         ttk.Label(r, text=name + ("" if opt else " *"), width=16, anchor="w").pack(side="left")
         ttk.Label(r, text=typ, width=9, foreground="#555").pack(side="left")
         var = self.tk.StringVar(master=self.top, value=str(vals.get(name, "") or ""))
-        ttk.Entry(r, textvariable=var, width=18).pack(side="left", fill="x", expand=True)
-        var.trace_add("write", lambda *a, u=it["uid"], n=name, v=var: _set_val(self, u, n, v.get()))
+        ent = ttk.Entry(r, textvariable=var, width=18)
+        ent.pack(side="left", fill="x", expand=True)
+        fields[name] = (var, ent)
+        var.trace_add("write", lambda *a, n=name: changed(n))
+    fill_defaults(initial=True)
+    if shown:
+        ttk.Label(box, text=T("A kitöltött alapértékek érvényesek; átírhatók.",
+                              "The filled-in defaults are applied; you can change them."),
+                  foreground="#555", wraplength=350, justify="left").pack(anchor="w")
     ttk.Label(box, text=T("Tömb: vesszővel elválasztva (pl. 0,1); szövegtömb: pontosvesszővel. "
                           "A * kötelező paramétert jelent. A paraméterek részletes súgója metaadat felvétele után jelenik meg.",
                           "Arrays: comma-separated (e.g. 0,1); string arrays: semicolon-separated. "
@@ -2599,8 +2817,8 @@ def _template_rows(self, fr, it):
               foreground="#555", wraplength=350, justify="left").pack(anchor="w")
     ttk.Button(box, text=T("Sablon alaphelyzet", "Reset template"), takefocus=False,
                command=lambda u=it["uid"]: _reset_vals(self, u)).pack(anchor="e", pady=2)
-    if required:
-        box.pack(fill="x", pady=(0, 4))
+    if required or uid in opened:
+        box.pack(fill="x", pady=(0, 4), after=button)
         visible[0] = True
         button.configure(text=T("Paraméterek elrejtése", "Hide parameters"))
 
@@ -2612,6 +2830,12 @@ def _refresh_list_ui(self):
     sg = self._seg()
     st = sg["state"] if sg else {}
     self.v_vsmode.set(vs_mode(st))
+    box = getattr(self, "_vs_onbox", None)
+    if box is not None:                 # szűrőlista módban a jelölőnégyzetnek nincs hatása: elrejtjük
+        if vs_mode(st) == "list":
+            box.pack_forget()
+        else:
+            box.pack(anchor="w", pady=1, before=self._vs_moderow)
     for w in fr.winfo_children():
         w.destroy()
     ttk = self.ttk
@@ -3039,6 +3263,7 @@ NEW = {
     "_start_play": _start_play, "_request": _request, "_vcmd": _vcmd,
     "_play_thread": _play_thread, "_caps_done": _caps_done, "output": output, "_load": _load,
     "_collect": _collect, "_make_vpy": _make_vpy, "_reset": _reset,
+    "_update_chain": _update_chain, "_refresh_tree": _refresh_tree,
 }
 
 
