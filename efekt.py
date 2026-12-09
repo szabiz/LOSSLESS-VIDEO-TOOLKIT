@@ -537,7 +537,11 @@ class _Latest:
 class EffectWindow:
     """Külön ablak: élő előnézet + effekt-beállítások szakaszonként; a Kimenet az Átalakítás fülre visz."""
 
-    def __init__(self, panel, ff, segs):
+    def __init__(self, panel, ff, segs, master=None, on_close=None):
+        """master: ha meg van adva, a felület nem külön ablakba, hanem ebbe a keretbe (az FFmpeg ablak „Képeffektek”
+        fülére) épül; on_close: a bezárás / Kimenet után hívódik."""
+        self.embedded = master is not None
+        self._on_close = on_close
         _log("NYITÁS v%s PIL=%s ffmpeg=%s segs=%d" % (EFEKT_VERSION, HAVE_PIL, getattr(ff, "ffmpeg", "?"), len(segs)))
         self.p, self.ff = panel, ff
         for _n in _GUARDED:                 # az efekt_vs.py által felülírtakat is (példányszinten) naplózzuk
@@ -566,22 +570,29 @@ class EffectWindow:
         self._inbox = queue.Queue()   # háttérszál -> Tk-szál üzenetek (a panel q-jától függetlenül)
         self._msg_keep = ""           # tartós üzenet (pl. automatikus váltás), amíg nincs újabb esemény
         self._wait_n = 0              # hányszor vártunk a vászon megjelenésére
-        # Megjegyzés: NINCS transient(), így az ablak címsorában ott van a minimalizálás / maximalizálás gomb is.
-        top = self.top = self.tk.Toplevel(panel.parent.winfo_toplevel())
-        top.title(_("Képeffektek – előnézet és beállítás", "Image effects - preview and settings"))
-        top.geometry("1260x820")
-        top.minsize(1000, 660)
-        try:
-            top.resizable(True, True)
-            top.attributes("-toolwindow", False)
-        except Exception:       # noqa
-            pass
-        top.protocol("WM_DELETE_WINDOW", self.close)
+        if self.embedded:
+            top = self.top = self.ttk.Frame(master)
+            top.pack(fill="both", expand=True)
+        else:
+            # Megjegyzés: NINCS transient(), így az ablak címsorában ott van a minimalizálás / maximalizálás gomb is.
+            top = self.top = self.tk.Toplevel(panel.parent.winfo_toplevel())
+            top.title(_("Képeffektek – előnézet és beállítás", "Image effects - preview and settings"))
+            top.geometry("1260x820")
+            top.minsize(1000, 660)
+            try:
+                top.resizable(True, True)
+                top.attributes("-toolwindow", False)
+            except Exception:       # noqa
+                pass
+            top.protocol("WM_DELETE_WINDOW", self.close)
         self.worker = _Latest(self._frame_work, self._frame_deliver)
         self._build()
         self._space_buttons(self.top)
         top.bind("<Configure>", lambda e: self._schedule_fit(400) if e.widget is top else None)
-        top.bind("<space>", self._space_key)
+        if self.embedded:                       # fülön nincs saját ablak: a Space a lap elemeire kötődik
+            self._space_widgets(self.top)
+        else:
+            top.bind("<space>", self._space_key)
         self._schedule_fit(300)
         self._inbox_poll()
         self.add_segments(segs)
@@ -595,6 +606,13 @@ class EffectWindow:
             return False
 
     def focus(self):
+        if self.embedded:
+            try:
+                self.p.show_fx_tab()
+                self.cv.focus_set()
+            except Exception:       # noqa
+                pass
+            return
         try:
             self.top.deiconify()
             self.top.lift()
@@ -616,6 +634,66 @@ class EffectWindow:
             self.top.destroy()
         except Exception:       # noqa
             pass
+        cb, self._on_close = self._on_close, None
+        if cb:
+            cb(self)
+
+    def _close_button(self):
+        """„Bezár”: a lap kiürül (mint régen az ablak bezárásakor), és a Szerkesztő jön elő."""
+        panel, embedded = self.p, self.embedded
+        self.close()
+        if embedded:
+            try:
+                panel.nb.select(panel.t_edit)
+            except Exception:       # noqa
+                pass
+
+    def _space_widgets(self, w):
+        for c in w.winfo_children():
+            if c.winfo_class() not in _BTN_CLASSES + ("Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox", "Combobox"):
+                c.bind("<KeyPress-space>", self._space_key)
+            self._space_widgets(c)
+
+    # ------------------------------------------------------------ fájl megnyitása közvetlenül itt
+    def open_files(self, _e=None):
+        paths = self.fd.askopenfilenames(
+            parent=self.top, title=_("Fájl megnyitása a Képeffektekhez", "Open file for image effects"),
+            filetypes=[(_("Videó", "Video"), "*.mts *.m2ts *.ts *.mkv *.webm *.mp4 *.m4v *.mov *.avi *.mpg *.vob"),
+                       ("*", "*.*")])
+        if not paths:
+            return "break"
+        paths = [os.path.normpath(p) for p in self.top.tk.splitlist(paths)]
+        ff = self.ff
+        self._status(_("Fájlok olvasása…", "Reading files…"))
+
+        def run():
+            res = []
+            for p in paths:
+                try:
+                    qi = ff.quick_info(p)
+                    dur, why = float(qi.get("duration") or 0.0), ""
+                    if not qi.get("w"):
+                        dur, why = 0.0, _("nincs benne videó", "it has no video")
+                except Exception as e:      # noqa
+                    dur, why = 0.0, str(e)
+                res.append((p, dur, why))
+            self._post(self._files_read, res, None)
+        threading.Thread(target=run, daemon=True).start()
+        return "break"
+
+    def _files_read(self, res, _err):
+        if not self._ok:
+            return
+        segs = [(p, 0.0, dur) for p, dur, _w in res if dur > 0]
+        bad = ["%s: %s" % (os.path.basename(p), why or _("nincs hossz-adat", "no duration data"))
+               for p, dur, why in res if dur <= 0]
+        self._status("")
+        if segs:
+            if not self.p.queue:        # üres Átalakítás lista: a Videó / Hang mezők ebből a fájlból töltődnek
+                self.p.autofill_source(segs[0][0], force=True, local=True)
+            self.add_segments(segs)
+        if bad:
+            self.mb.showwarning("FFmpeg", "\n".join(bad), parent=self.top)
 
     def _post(self, fn, res, err):
         """Háttérszálból a Tk-szálra. SAJÁT sorba megy, amit az ablak maga üríti (_inbox_poll).
@@ -1058,8 +1136,8 @@ class EffectWindow:
 
     def _build_bottom(self, f):
         tk, ttk, top = self.tk, self.ttk, self.top
-        g = ttk.LabelFrame(f, text=_("Szakaszok (a Szerkesztőből átvéve) – szakaszonként külön effekt",
-                                     "Segments (from the Editor) - separate effects per segment"), padding=4)
+        g = ttk.LabelFrame(f, text=_("Szakaszok (a Szerkesztőből vagy megnyitott fájlból) – szakaszonként külön effekt",
+                                     "Segments (from the Editor or an opened file) - separate effects per segment"), padding=4)
         g.pack(fill="x")
         # Állandó állapotsor a szakaszok alatt: mindig látszik, fix magasságú (2 sor)
         try:
@@ -1089,13 +1167,16 @@ class EffectWindow:
                         (_("Szakasz eltávolítása", "Remove segment"), self._remove)):
             ttk.Button(bb, text=txt, command=fn, takefocus=False).pack(fill="x", pady=1)
         ob = ttk.Frame(g)
-        ob.pack(side="right", padx=6)
-        try:
-            big = ttk.Button(ob, text=_("✔ Kimenet → Átalakítás fül", "✔ Output → Convert tab"), command=self.output, style="Big.TButton")
-        except Exception:       # noqa
-            big = ttk.Button(ob, text=_("✔ Kimenet → Átalakítás fül", "✔ Output → Convert tab"), command=self.output)
-        big.pack(fill="x", pady=2, ipady=6)
-        ttk.Button(ob, text=_("Bezár", "Close"), command=self.close, takefocus=False).pack(fill="x")
+        for txt, fn in ((_("Fájl megnyitása…", "Open file…"), self.open_files),
+                        (_("✔ Kimenet → Átalakítás fül", "✔ Output → Convert tab"), self.output),
+                        (_("Bezár", "Close"), self._close_button)):
+            ttk.Button(ob, text=txt, command=fn, takefocus=False).pack(fill="x", pady=1)
+        # a gombok kapják meg először a helyüket, a lista a maradékot: keskenyebb ablakban sem tűnnek el
+        self.tree.pack_forget()
+        bb.pack_forget()
+        ob.pack(side="right", padx=6, anchor="s")
+        bb.pack(side="right", padx=6, anchor="s")
+        self.tree.pack(side="left", fill="both", expand=True)
 
     # ------------------------------------------------------------ állapot <-> felület
     def _collect(self):
@@ -1590,7 +1671,7 @@ class EffectWindow:
                 # Szűk ablak: a jobb panel (min. 400 px) miatt a kép nem érné el a teljes magasságot (üres sáv maradna).
                 # Ilyenkor az ablakot szélesítjük (a képernyő széléig), így a kép pontos arányban kitölti a helyet.
                 try:
-                    top = self.top
+                    top = self.top.winfo_toplevel()
                     if top.state() == "normal":
                         need = w - (total - 400)
                         scr = top.winfo_screenwidth()
@@ -2286,9 +2367,9 @@ def _bind_guard(obj, name):
     setattr(obj, name, run)
 
 
-def open_window(panel, ff, segs):
+def open_window(panel, ff, segs, master=None, on_close=None):
     """Az lvt_ffmpeg.py hívja: panel = FfmpegPanel, ff = FFmpeg objektum, segs = [(forrás, kezdet, vég), ...]."""
-    return EffectWindow(panel, ff, segs)
+    return EffectWindow(panel, ff, segs, master=master, on_close=on_close)
 
 try:
     import sys, traceback
