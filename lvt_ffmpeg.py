@@ -51,7 +51,7 @@ Changes in version 1.6:
     frame-accurate on MPEG-TS / M2TS files), but happens in the filter. For stream copy (copy), the old method remains.
 
 Changes in version 1.5:
-- VIDEO EFFECTS: from the Editor, the "→ Selected to Video Effects" button opens a separate window (efekt.py), with live
+- VIDEO EFFECTS: from the Editor, the "→ Selected to Video Effects" button opens the Image effects tab (efekt.py), with live
     preview (resize, crop, rotate, deinterlace, brightness/shadow/color, sharpen, noise reduction,
     VapourSynth, custom -vf). Separate settings per segment; the "Output" button sends the segments along with
     the filter chain to the Convert tab list. Without efekt.py, the module works the old way.
@@ -92,7 +92,7 @@ import time
 import lvt_smartcut
 import lvt_iframe
 
-MODULE_VERSION = "2.0"
+MODULE_VERSION = "2.1"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".lvt_ffmpeg.json")
 LANG = "en"          # default UI language (English); "hu" = Magyar
 
@@ -116,10 +116,55 @@ class CancelFlag(threading.Event):
     def __init__(self):
         threading.Event.__init__(self)
         self.keep = self.can_keep = self.has_final = False
+        self.paused = False
+        self._lock = threading.Lock()
+        self._procs = None          # a futó folyamatok listáját adó függvény
 
     def clear(self):
+        self.resume()
         threading.Event.clear(self)
         self.keep = self.can_keep = self.has_final = False
+
+    def set(self):
+        threading.Event.set(self)
+        self.resume()               # a felfüggesztett folyamatot tovább kell engedni, hogy leállhasson
+
+    def attach(self, getter):
+        with self._lock:
+            self._procs = getter
+            if getter and self.paused:
+                _suspend(getter(), True)
+
+    def pause(self):
+        with self._lock:
+            if not self.paused and not self.is_set():
+                self.paused = True
+                if self._procs:
+                    _suspend(self._procs(), True)
+
+    def resume(self):
+        with self._lock:
+            if self.paused:
+                self.paused = False
+                if self._procs:
+                    _suspend(self._procs(), False)
+
+
+def _suspend(procs, on):
+    """Futó folyamatok felfüggesztése / folytatása (Windows: ntdll, máshol: SIGSTOP / SIGCONT)."""
+    for pr in procs:
+        try:
+            if pr.poll() is not None:
+                continue
+            if os.name == "nt":
+                import ctypes
+                fn = ctypes.windll.ntdll.NtSuspendProcess if on else ctypes.windll.ntdll.NtResumeProcess
+                fn(ctypes.c_void_p(int(pr._handle)))
+            else:
+                import signal
+                pr.send_signal(signal.SIGSTOP if on else signal.SIGCONT)
+        except (OSError, AttributeError, ValueError):
+            pass
 
 
 
@@ -209,7 +254,7 @@ HELP_CONVERT_HU = (
     "2. Preset: válassz mintát. A „Fast copy” gyors, nem kódol újra.",
     "3. Output file: írd be a célfájl nevét, vagy a … gombbal válaszd ki.",
     "4. Parancs megtekintése (Show command): ellenőrizd a parancsot.",
-    "5. Start: indul az átalakítás. Cancel: megszakítja.",
+    "5. Start: indul az átalakítás. Szünet / Folytatás: megállítja, majd folytatja. Megszakít: leállítja.",
     "",
     "SZAKASZOK LISTA",
     "▲ Fel / ▼ Le: a sorrend. Ebben a sorrendben készül el a kimenet.",
@@ -271,7 +316,7 @@ HELP_CONVERT_EN = (
     "2. Preset: choose a profile. \"Fast copy\" is quick and does not re-encode.",
     "3. Output file: type the target file name, or pick it with the … button.",
     "4. Show command: check the exact command before you run it.",
-    "5. Start: runs the conversion. Cancel: stops it.",
+    "5. Start: runs the conversion. Pause / Resume: holds and continues it. Cancel: stops it.",
     "",
     "SEGMENT LIST",
     "▲ Up / ▼ Down: the order. The output is made in this order.",
@@ -479,7 +524,7 @@ def load_config():
            "presets": {}, "fx_presets": {}}
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg.update({k: v for k, v in json.load(f).items() if k in cfg})
+            cfg.update(json.load(f))      # minden kulcs megmarad (pl. vs_vspipe, vs_plugins, vs_profiles)
     except (OSError, ValueError):
         pass
     if not isinstance(cfg.get("presets"), dict):
@@ -1796,6 +1841,11 @@ class FFmpeg:
         tags = self.bps_tags(cmd)
         if tags:
             cmd[-1:-1] = tags               # a kimenet elé (helyben: a PipeCmd tulajdonságai megmaradnak)
+        # két munka között megnyomott Szünet: a következő parancs csak folytatás után indul
+        while cancel is not None and getattr(cancel, "paused", False) and not cancel.is_set():
+            time.sleep(0.1)
+        if cancel is not None and cancel.is_set():
+            raise FFError("cancelled")
         t_start = time.time()
         if cancel is not None and hasattr(cancel, "can_keep"):
             cancel.can_keep = pipe is None          # részmentés csak a közvetlen ffmpeg-futásnál lehetséges
@@ -1811,6 +1861,8 @@ class FFmpeg:
             if pipe:
                 pipe.kill()
             raise FFError(str(e))
+        if cancel is not None and hasattr(cancel, "attach"):
+            cancel.attach((lambda: list(pipe.procs)) if pipe else (lambda: [p]))
         tail = []
         try:
             for raw in p.stdout:
@@ -1850,6 +1902,8 @@ class FFmpeg:
                         log(ln)
             p.wait()
         finally:
+            if cancel is not None and hasattr(cancel, "attach"):
+                cancel.attach(None)
             if p.poll() is None:
                 p.kill()
             try:
@@ -2296,6 +2350,120 @@ class _AnalyzerHost:
             return None
 
 
+def filter_options(options, text):
+    """Gépelés közbeni szűrés (kis- és nagybetű mindegy): elöl a beírt betűkkel KEZDŐDŐ nevek,
+    utánuk azok, amelyek máshol tartalmazzák. options: [(név, sor szövege)]."""
+    t = (text or "").strip().lower()
+    if not t:
+        return list(options)
+    head = [o for o in options if o[0].lower().startswith(t)]
+    return head + [o for o in options if t in o[0].lower() and not o[0].lower().startswith(t)]
+
+
+class _TypeAhead:
+    """Gépelésre szűrő lista egy Combobox alatt. A fókusz a mezőben marad, így folyamatosan lehet írni.
+    ↑/↓: lépés, Enter / Tab / kattintás: választás, Esc: vissza az előző értékre."""
+
+    def __init__(self, tk, cb, options):
+        self.tk, self.cb, self.options = tk, cb, options
+        self.win = self.lb = None
+        self.items = []
+        self.old = None             # a gépelés előtti érték (None: nincs folyamatban szerkesztés)
+        cb.bind("<FocusIn>", lambda e: cb.after_idle(lambda: cb.selection_range(0, "end")), add="+")
+        cb.bind("<KeyPress>", self._press, add="+")
+        cb.bind("<KeyRelease>", self._release, add="+")
+        cb.bind("<FocusOut>", lambda e: cb.after(150, self._left), add="+")
+        cb.bind("<Button-1>", lambda e: self._finish(), add="+")
+        cb.bind("<<ComboboxSelected>>", lambda e: self._reset(), add="+")
+        cb.winfo_toplevel().bind("<Configure>", lambda e: self._hide(), add="+")
+
+    def _press(self, e):
+        if e.keysym in ("Up", "Down") and self.win:
+            i = self.lb.curselection()
+            i = (i[0] if i else -1) + (1 if e.keysym == "Down" else -1)
+            i = min(max(i, 0), len(self.items) - 1)
+            self.lb.selection_clear(0, "end")
+            self.lb.selection_set(i)
+            self.lb.see(i)
+            return "break"
+        if e.keysym in ("Return", "KP_Enter", "Tab") and self.old is not None:
+            self._finish(highlighted=True)
+            return None if e.keysym == "Tab" else "break"
+        if e.keysym == "Escape" and self.old is not None:
+            self.cb.set(self.old)
+            self._reset()
+            return "break"
+        if self.old is None and (e.char.isprintable() and e.char or e.keysym in ("BackSpace", "Delete")):
+            self.old = self.cb.get()
+        return None
+
+    def _release(self, e):
+        if self.old is None or e.keysym in ("Up", "Down", "Return", "KP_Enter", "Tab", "Escape",
+                                            "Left", "Right", "Home", "End", "Shift_L", "Shift_R"):
+            return
+        self.items = filter_options(self.options(), self.cb.get())
+        if not self.items:
+            self._hide()
+            return
+        if self.win is None:
+            self.win = self.tk.Toplevel(self.cb)
+            self.win.wm_overrideredirect(True)
+            sb = self.tk.Scrollbar(self.win, orient="vertical")
+            self.lb = self.tk.Listbox(self.win, exportselection=False, activestyle="none",
+                                      takefocus=0, yscrollcommand=sb.set)
+            sb.config(command=self.lb.yview)
+            sb.pack(side="right", fill="y")
+            self.lb.pack(side="left", fill="both", expand=True)
+            self.lb.bind("<ButtonRelease-1>", lambda ev: self._finish(highlighted=True))
+        self.lb.delete(0, "end")
+        for _name, label in self.items:
+            self.lb.insert("end", label)
+        self.lb.selection_set(0)
+        self.lb.config(height=min(10, len(self.items)))
+        self.win.update_idletasks()
+        width = max(self.cb.winfo_width(), min(520, self.win.winfo_reqwidth()))
+        self.win.geometry("%dx%d+%d+%d" % (width, self.win.winfo_reqheight(), self.cb.winfo_rootx(),
+                                          self.cb.winfo_rooty() + self.cb.winfo_height()))
+        self.win.lift()
+
+    def _left(self):
+        try:
+            f = self.cb.focus_get()
+        except (KeyError, self.tk.TclError):
+            f = None
+        if f is not self.cb and (self.win is None or f is not self.lb):
+            self._finish()
+
+    def _finish(self, highlighted=False):
+        """Szerkesztés lezárása: a kijelölt (Enter / kattintás) vagy a pontosan beírt név; egyébként a régi érték."""
+        if self.old is None:
+            return
+        typed = codec_name(self.cb.get()).lower()
+        pick = None
+        if highlighted and self.win and typed:
+            i = self.lb.curselection()
+            if i:
+                pick = self.items[i[0]][0]
+        if pick is None:
+            pick = next((n for n, _l in self.options() if n.lower() == typed), None)
+        if pick is None and typed and self.options():
+            self.cb.set(self.old)
+            self._reset()
+            return
+        self.cb.set(pick if pick is not None else self.cb.get().strip())
+        self._reset()
+        self.cb.event_generate("<<ComboboxSelected>>")
+
+    def _hide(self):
+        if self.win is not None:
+            self.win.destroy()
+            self.win = self.lb = None
+
+    def _reset(self):
+        self.old = None
+        self._hide()
+
+
 class FfmpegPanel:
     """Önálló panel tetszőleges Tk tárolóban. tk/ttk/filedialog/messagebox kívülről érkezik (mint a vágónál)."""
 
@@ -2331,6 +2499,8 @@ class FfmpegPanel:
         self.fx_reopen = {}     # EREDETI (forrás, kezdet, vég) kulcs -> {"state": ...}: a VapourSynth-es szakasz forrása a renderelt fájl,
                                 # de az újranyitáshoz (Szerkesztő / Átalakítás) az eredeti beállítások kellenek
         self._fx_win = None
+        self._stopped = set()    # megszakított futások cél fájljai: újraindításkor számozott név jár
+        self._run_targets = []   # a most induló átalakítás cél fájljai
         self.mt_job = None      # a Többsávos vágó projektje (dict), ha az Átalakítás lista azt tartalmazza (MT_MARK elem)
         self._mt_tab = None
 
@@ -2404,6 +2574,8 @@ class FfmpegPanel:
         self.nb.add(self.t_edit, text=_("Szerkesztő", "Editor"))
         self.t_mt = ttk.Frame(self.nb, padding=4)
         self.nb.add(self.t_mt, text=_("Többsávos vágó", "Multitrack editor"))
+        self.t_fx = ttk.Frame(self.nb)
+        self.nb.add(self.t_fx, text=_("Képeffektek", "Image effects"))
         # az "Előnézet / vágási pont" fül nincs a füllistán (a Szerkesztő kiváltja); a t_prev keret csak
         # a háttérben marad, hogy a hozzá tartozó kód ne igényeljen módosítást
         self.nb.add(self.t_conv, text=_("Átalakítás / pontos vágás", "Convert / exact cut"))
@@ -2594,6 +2766,8 @@ class FfmpegPanel:
                 return
             out = os.path.normpath(out)
             self.o["out"].set(out)
+        if out and not show_only:
+            out = o["out"] = self._fresh_out(out)
         tmpdir = tempfile.mkdtemp(prefix="lvt_mt_")
 
         def cleanup():
@@ -2643,7 +2817,7 @@ class FfmpegPanel:
         if fam.get(os.path.splitext(out)[1].lower()) != fam.get(ext):
             out = os.path.splitext(out)[0] + ext          # a Smart kimenet a forrás konténercsaládjában marad
             self._status(_("A kimenet kiterjesztése a forráséhoz igazodott: ", "Output extension matched to the source: ") + ext)
-        self.o["out"].set(out)
+        out = self._fresh_out(out)
         try:
             jobs, final, cleanup = mt.build_smart_jobs(ff, plan, out, overwrite=bool(o.get("overwrite", True)), cancel=self.cancel)
         except Exception as e:      # noqa
@@ -2779,7 +2953,7 @@ class FfmpegPanel:
         self.cb_c = ttk.Combobox(rc, textvariable=self.o["container"], values=[""], width=24)
         self.cb_c.pack(side="left")
         self.cb_c.bind("<<ComboboxSelected>>", self._apply_container)
-        self.cb_c.bind("<KeyRelease>", self._container_typed)
+        self._ta_c = _TypeAhead(tk, self.cb_c, lambda: [(n, n) for n in self.cb_c.cget("values") if n])
         ttk.Label(rc, text=_("Kiterjesztés", "Extension")).pack(side="left", padx=(10, 2))
         self.cb_ext = ttk.Combobox(rc, textvariable=self.v_ext, values=[""], width=8)
         self.cb_ext.bind("<KeyRelease>", lambda _e: getattr(self, "_upd_ext_in_out", lambda: None)())
@@ -2816,6 +2990,8 @@ class FfmpegPanel:
         self._entry(a, "-af", self.o["af"], 1, 2, 30, span=3)
         self.lbl_adesc = ttk.Label(a, text="", foreground="#00695c")
         self.lbl_adesc.grid(row=2, column=0, columnspan=8, sticky="w", padx=2, pady=(2, 0))
+        self._ta_v = _TypeAhead(tk, self.cb_v, lambda: self._codec_options("v"))
+        self._ta_a = _TypeAhead(tk, self.cb_a, lambda: self._codec_options("a"))
         for _v in (self.o["vcodec"], self.o["acodec"]):
             try:
                 _v.trace_add("write", self._upd_codec_desc)     # profil / előbeállítás is frissíti
@@ -2835,6 +3011,9 @@ class FfmpegPanel:
         ttk.Button(r6, text=_("Parancs megtekintése", "Show command"), command=self.show_cmd).pack(side="left")
         self.btn_run = ttk.Button(r6, text=_("Indítás", "Start"), command=self.run)
         self.btn_run.pack(side="left", padx=6)
+        self.btn_pause = ttk.Button(r6, text=_("Szünet", "Pause"), command=self.toggle_pause, width=11)
+        self.btn_pause.pack(side="left", padx=(0, 6))
+        self.btn_pause.state(["disabled"])
         ttk.Button(r6, text=_("Megszakít", "Cancel"), command=self.request_cancel).pack(side="left")
         ttk.Progressbar(f, variable=self.v_prog, maximum=1.0).pack(fill="x", pady=(5, 5))
         self.ent_cmd = ttk.Entry(f, textvariable=self.v_cmd, state="readonly")
@@ -2874,6 +3053,29 @@ class FfmpegPanel:
             ed.on_show()
         else:
             ed.pause(quiet=True)
+        if self.nb.select() == str(self.t_fx):
+            self._fx_tab_shown()
+        else:                                   # másik fülre váltva a Képeffektek lejátszása (és hangja) leáll
+            w = self._fx_alive()
+            if w is not None and w._playing:
+                w._stop_play()
+
+    def toggle_pause(self):
+        """„Szünet / Folytatás” gomb: a futó átalakítás felfüggesztése, majd folytatása ugyanonnan."""
+        c = self.cancel
+        if not self.busy or c.is_set():
+            return
+        if c.paused:
+            c.resume()
+            self._status(_("Átalakítás folytatva.", "Conversion resumed."))
+        else:
+            c.pause()
+            self._status(_("Szüneteltetve – a Folytatás gombbal megy tovább.", "Paused – press Resume to continue."))
+        self._upd_pause()
+
+    def _upd_pause(self):
+        self.btn_pause.config(text=_("Folytatás", "Resume") if self.cancel.paused else _("Szünet", "Pause"))
+        self.btn_pause.state(["!disabled"] if self.busy else ["disabled"])
 
     def request_cancel(self):
         """„Megszakít” gomb. Futó kódolásnál megkérdezi, hogy az addig kódolt rész (hanggal együtt) megmaradjon-e."""
@@ -3072,15 +3274,26 @@ class FfmpegPanel:
         threading.Thread(target=run, daemon=True).start()
 
     def _poll(self):
+        # Egyszerre legfeljebb 300 üzenet: hosszú kódolásnál a sok naplósor mellett is jut idő a képernyő (folyamatsáv)
+        # frissítésére. Egy hibás üzenet nem állíthatja le a feldolgozást.
+        delay = 150
         try:
-            while True:
+            for _n in range(300):
                 kind, res, err = self.q.get_nowait()
                 if callable(kind):
-                    kind(res, err)
+                    try:
+                        kind(res, err)
+                    except Exception:       # noqa
+                        try:
+                            import traceback
+                            traceback.print_exc()
+                        except Exception:   # noqa
+                            pass
+            delay = 10                      # maradt még a sorban
         except queue.Empty:
             pass
         try:
-            self.parent.after(150, self._poll)
+            self.parent.after(delay, self._poll)
         except Exception:       # az ablak már bezárult
             pass
 
@@ -3648,6 +3861,14 @@ class FfmpegPanel:
         except Exception:
             pass
 
+    def _codec_options(self, kind):
+        # a gépeléses szűrő teljes választéka (a „Továbbiak…” mögötti kodekek is), a konténer szerint
+        res = [(n, codec_label(n, d)) for _t, rows in self._codec_groups(kind) for n, d, miss in rows if not miss]
+        if not res:
+            cb = self.cb_v if kind == "v" else self.cb_a
+            res = [(codec_name(r), r) for r in cb.cget("values") if not is_more_row(r)]
+        return res
+
     def _codec_desc(self, kind, name):
         # a lista szerinti rövid leírás; ha nincs, az FFmpeg saját leírása
         d = CODEC_INFO.get((name or "").strip())
@@ -3733,15 +3954,6 @@ class FfmpegPanel:
     def _ext_chosen(self, _e=None):
         # a kézzel választott kiterjesztés dönthet úgy, hogy a Videó rész kikapcsol (.mka / .m4a)
         self._apply_container(quiet=True)
-
-    def _container_typed(self, _e=None):
-        # a beírt konténernevet is komolyan vesszük, ha pontosan egy muxernek felel meg
-        try:
-            c = self.o["container"].get().strip()
-        except Exception:
-            return
-        if not c or c in CONTAINERS:
-            self._apply_container()
 
     def _upd_cont_hint(self):
         # egy sorban: mi fér a konténerbe, és mi inaktív most
@@ -3980,28 +4192,84 @@ class FfmpegPanel:
         return lst, (vsx if any(vsx) else None)
 
     def open_effects(self, src, rngs):
-        """Megnyitja (vagy frissíti) a Képeffektek ablakot a megadott szakaszokkal: rngs = [(kezdet, vég), ...]."""
+        """A Képeffektek fülre viszi a megadott szakaszokat: rngs = [(kezdet, vég), ...]."""
         ff = self._need()
         if not ff or not src or not rngs:
             return
-        ef, err = load_efekt()
-        if ef is None:
-            self.mb.showwarning("FFmpeg", _("A Képeffektek modul (efekt.py) nem tölthető be – tedd az lvt_ffmpeg.py mellé.\n\n",
-                                            "The image effects module (efekt.py) could not be loaded - put it next to lvt_ffmpeg.py.\n\n") + err)
-            return
-        segs = [(src, a, b) for a, b in rngs]
+        self._fx_show(ff, [(src, a, b) for a, b in rngs])
+
+    def _fx_alive(self):
         w = self._fx_win
         try:
-            if w is not None and w.alive():
-                w.add_segments(segs)
-                w.focus()
-                return
+            return w if (w is not None and w.alive()) else None
+        except Exception:       # noqa
+            return None
+
+    def _fx_show(self, ff, segs):
+        """A Képeffektek fül felépítése (ha még üres), a szakaszok átadása és a fülre váltás."""
+        w = self._fx_alive()
+        if w is not None:
+            w.ff = ff
+            w.add_segments(segs)
+            w.focus()
+            return
+        if self._fx_build(ff, segs):
+            self.show_fx_tab()
+
+    def _fx_build(self, ff, segs):
+        for c in self.t_fx.winfo_children():
+            c.destroy()
+        ef, err = load_efekt()
+        if ef is None:
+            msg = _("A Képeffektek modul (efekt.py) nem tölthető be – tedd az lvt_ffmpeg.py mellé.\n\n",
+                    "The image effects module (efekt.py) could not be loaded - put it next to lvt_ffmpeg.py.\n\n") + err
+        else:
+            try:
+                self._fx_win = ef.open_window(self, ff, segs, master=self.t_fx, on_close=self._fx_closed)
+                return True
+            except Exception as e:      # noqa
+                for c in self.t_fx.winfo_children():
+                    c.destroy()
+                msg = _("A Képeffektek oldal nem indult el:\n", "The effects page failed to start:\n") + str(e)
+        self.ttk.Label(self.t_fx, text=msg, wraplength=760, justify="left", padding=8).pack(fill="x")
+        if segs:
+            self.mb.showwarning("FFmpeg", msg)
+        return False
+
+    def _fx_closed(self, w):
+        if self._fx_win is w:
+            self._fx_win = None
+
+    def show_fx_tab(self):
+        """A Képeffektek fülre vált; ha az ablak keskeny, kiszélesíti (a képernyő határáig)."""
+        self.nb.select(self.t_fx)
+        try:
+            top = self.parent.winfo_toplevel()
+            top.update_idletasks()
+            if str(top.state()) == "normal" and top.winfo_width() < 1260:
+                wd = min(1260, top.winfo_screenwidth())
+                x = max(0, min(top.winfo_x(), top.winfo_screenwidth() - wd))
+                top.geometry("%dx%d+%d+%d" % (wd, top.winfo_height(), x, max(0, top.winfo_y())))
         except Exception:       # noqa
             pass
+
+    def _fx_tab_shown(self):
+        """A fül kiválasztásakor: az üres oldal felépítése, hogy innen is lehessen fájlt megnyitni."""
+        if self._fx_alive() is None:
+            ff = _MultitrackHost(self).ff(quiet=True)
+            if ff is None:
+                for c in self.t_fx.winfo_children():
+                    c.destroy()
+                self.ttk.Label(self.t_fx, padding=8, text=_("Kapcsold be a modult, és add meg az ffmpeg helyét a Beállítás fülön.",
+                                                           "Enable the module and set the ffmpeg path on the Setup tab.")).pack(anchor="w")
+                return
+            if not self._fx_build(ff, []):
+                return
+        self.show_fx_tab()
         try:
-            self._fx_win = ef.open_window(self, ff, segs)
-        except Exception as e:      # noqa
-            self.mb.showwarning("FFmpeg", _("A Képeffektek ablak nem nyílt meg:\n", "The effects window failed to open:\n") + str(e))
+            self.parent.after_idle(lambda: self._fx_alive() and self._fx_win.cv.focus_set())
+        except Exception:       # noqa
+            pass
 
     def q_effects(self):
         """Az Átalakítás lista kijelölt (ha nincs: az összes) szakaszát megnyitja újra szerkesztésre a Képeffektekben."""
@@ -4017,25 +4285,11 @@ class FfmpegPanel:
         ff = self._need()
         if not ff:
             return
-        ef, err = load_efekt()
-        if ef is None:
-            self.mb.showwarning("FFmpeg", _("A Képeffektek modul (efekt.py) nem tölthető be.\n\n", "efekt.py could not be loaded.\n\n") + err)
-            return
         segs = []
         for i in sel:
             e = self.fx.get(self._fx_key(*self.queue[i])) or {}
             segs.append(tuple(e["orig"]) if e.get("orig") else self.queue[i])    # renderelt fájl helyett az eredeti szakasz
-        try:
-            if self._fx_win is not None and self._fx_win.alive():
-                self._fx_win.add_segments(segs)
-                self._fx_win.focus()
-                return
-        except Exception:       # noqa
-            pass
-        try:
-            self._fx_win = ef.open_window(self, ff, segs)
-        except Exception as e:      # noqa
-            self.mb.showwarning("FFmpeg", str(e))
+        self._fx_show(ff, segs)
 
     def fx_apply(self, items):
         """A Képeffektek ablak "Kimenet" gombja hívja: items = [{"src","a","b","vf","state", "orig", "conv"}, ...].
@@ -4098,7 +4352,7 @@ class FfmpegPanel:
         operációs rendszer máshová adhatja a fókuszt, és a főablak a többi mögött maradna / minimalizálva lenne)."""
         def go():
             try:
-                w = self.f
+                w = self.parent
                 while w is not None:                    # minden fölötte lévő fül-tárolóban ez a panel legyen kijelölve
                     p = w.master
                     if p is None:
@@ -4395,6 +4649,66 @@ class FfmpegPanel:
 
         return builder, None, None, shown
 
+    def _log_line(self, s):
+        """Naplósor az Átalakítás fülre; csak az utolsó 2000 sor marad meg (hosszú kódolásnál se lassuljon a felület)."""
+        self.txt_log.insert("end", s + "\n")
+        extra = int(self.txt_log.index("end-1c").split(".")[0]) - 2000
+        if extra > 0:
+            self.txt_log.delete("1.0", "%d.0" % (extra + 1))
+
+    def _bar_full(self):
+        """Kész: a folyamatsáv a végéig, és ki is rajzolódik, MIELŐTT a „Kész” ablak megjelenik."""
+        self.v_prog.set(1.0)
+        try:
+            self.parent.update_idletasks()
+        except Exception:       # noqa
+            pass
+
+    # ---- kimeneti fájlnév: megszakítás / meglévő fájl esetén számozás ----
+    @staticmethod
+    def _norm_path(p):
+        return os.path.normcase(os.path.abspath(p))
+
+    def _fresh_out(self, out, items=()):
+        """A használandó cél fájl. Ha ez a név egy megszakított futásé volt, vagy (a „felülírás” nélkül) már létezik,
+        sorszámot kap: név_001, név_002… A Cél fájl mezőbe is beírja, és megjegyzi, mely fájlokba ír a futás."""
+        items = list(items)
+        norm = self._norm_path
+        sep = len(items) > 1 and self.v_qmode.get() == "sep"
+        srcs = {norm(it[0]) for it in items}
+        if sep and len(srcs) > 1:           # saját nevű külön fájlok: a _sep_targets maga számoz
+            self._run_targets = self._sep_targets(items, out)
+            return out
+        over = bool(self.b["overwrite"].get())
+        if not items and self.v_src.get().strip():
+            srcs = {norm(self.v_src.get().strip())}
+
+        def targets(p):
+            if not sep:
+                return [p]
+            base, ext = os.path.splitext(p)
+            return ["%s_%03d%s" % (base, i + 1, ext) for i in range(len(items))]
+
+        def used(p):
+            return any(norm(t) in self._stopped or norm(t) in srcs or (not over and os.path.exists(t)) for t in targets(p))
+
+        new = out
+        if used(out):
+            base, ext = os.path.splitext(out)
+            m = re.match(r"^(.*)_(\d{3})$", base)
+            k = 1
+            if m:
+                base, k = m.group(1), int(m.group(2)) + 1
+            while True:
+                new = "%s_%03d%s" % (base, k, ext)
+                if not used(new):
+                    break
+                k += 1
+        if new != self.o["out"].get():
+            self.o["out"].set(new)
+        self._run_targets = targets(new)
+        return new
+
     def run_lazy(self, ff, builder, out=""):
         """Mint a run_jobs, de a munkák összeállítása (kulcskocka-elemzés) a háttérszálon történik."""
         if self.busy:
@@ -4404,7 +4718,9 @@ class FfmpegPanel:
         self.v_prog.set(0.0)
         self.txt_log.delete("1.0", "end")
         self.btn_run.state(["disabled"])
+        self._upd_pause()
         self.cancel.has_final = True        # amíg a munkák össze nem állnak, nincs részmentés
+        targets, self._run_targets = self._run_targets, []
 
         def work():
             jobs, final, cleanup = [], None, None
@@ -4421,7 +4737,7 @@ class FfmpegPanel:
                     for i, (cmd, total) in enumerate(jobs):
                         ff.run_convert(cmd, total,
                                        lambda fr, i=i: self.q.put((lambda r, e, v=(i + fr) / n: self.v_prog.set(v), None, None)),
-                                       lambda s: self.q.put((lambda r, e, s=s: self.txt_log.insert("end", s + "\n"), None, None)),
+                                       lambda s: self.q.put((lambda r, e, s=s: self._log_line(s), None, None)),
                                        self.cancel)
                 except FFError as e:
                     if str(e) != "cancelled_keep":
@@ -4437,6 +4753,10 @@ class FfmpegPanel:
         def done(res, err):
             self.busy = False
             self.btn_run.state(["!disabled"])
+            self.cancel.resume()
+            self._upd_pause()
+            if res == "kept" or (err and str(err) == "cancelled"):      # megszakítva: legközelebb új (számozott) név
+                self._stopped.update(self._norm_path(t) for t in targets)
             if err:
                 msg = str(err)
                 self._status(_("Megszakítva, a félkész fájl törölve." if msg == "cancelled" else "Hiba: %s" % msg.splitlines()[-1],
@@ -4448,11 +4768,11 @@ class FfmpegPanel:
                 self.mb.showinfo("FFmpeg", _("Megszakítva. Az addig kódolt rész (hanggal) elmentve:\n",
                                              "Cancelled. The part encoded so far (with audio) was saved:\n") + out)
             else:
-                self.v_prog.set(1.0)
+                self._bar_full()
                 self._status(_("Kész: ", "Done: ") + out)
                 self.mb.showinfo("FFmpeg", _("Kész:\n", "Done:\n") + out)
 
-        self._status(_("Kulcskocka-elemzés és átalakítás folyamatban…", "Analysing keyframes and converting…"))
+        self._status(_("Kulcskocka-elemzés és átalakítás folyamatban… → ", "Analysing keyframes and converting… → ") + os.path.basename(out))
         self._bg(work, done)
 
     def _sep_targets(self, items, out):
@@ -4467,7 +4787,7 @@ class FfmpegPanel:
         if len(srcs) == 1:
             return ["%s_%03d%s" % (base, i + 1, ext) for i in range(len(items))]
         stems = [os.path.splitext(os.path.basename(it[0]))[0] for it in items]
-        taken = set(srcs)           # a forrásfájlokat soha nem írjuk felül
+        taken = set(srcs) | self._stopped      # a forrásfájlokat soha nem írjuk felül; megszakított név sem ismétlődik
         res = []
         for stem in stems:
             tg = os.path.join(outdir, stem + ext)
@@ -4499,6 +4819,7 @@ class FfmpegPanel:
                 return None
             out = os.path.normpath(out)
             self.o["out"].set(out)
+        out = o["out"] = self._fresh_out(out, items)
         base, ext = os.path.splitext(out)
         tmpdir = None
         if len(items) > 1 and self.v_qmode.get() == "sep":
@@ -4612,6 +4933,9 @@ class FfmpegPanel:
             self.v_cmd.set(cmdline(jobs[0][0]))
             self.run_jobs(ff, jobs, final=final, out=out, cleanup=cleanup)
             return
+        cur = self._opts()["out"].strip()
+        if cur:
+            self._fresh_out(cur)
         ff, cmd, total = self._make_cmd()
         if not cmd:
             return
@@ -4627,8 +4951,10 @@ class FfmpegPanel:
         self.v_prog.set(0.0)
         self.txt_log.delete("1.0", "end")
         self.btn_run.state(["disabled"])
+        self._upd_pause()
         self.cancel.has_final = bool(final)
         n = len(jobs)
+        targets, self._run_targets = self._run_targets, []
 
         def work():
             try:
@@ -4637,7 +4963,7 @@ class FfmpegPanel:
                     for i, (cmd, total) in enumerate(jobs):
                         ff.run_convert(cmd, total,
                                        lambda fr, i=i: self.q.put((lambda r, e, v=(i + fr) / n: self.v_prog.set(v), None, None)),
-                                       lambda s: self.q.put((lambda r, e, s=s: self.txt_log.insert("end", s + "\n"), None, None)),
+                                       lambda s: self.q.put((lambda r, e, s=s: self._log_line(s), None, None)),
                                        self.cancel)
                 except FFError as e:
                     if str(e) != "cancelled_keep":
@@ -4653,6 +4979,10 @@ class FfmpegPanel:
         def done(res, err):
             self.busy = False
             self.btn_run.state(["!disabled"])
+            self.cancel.resume()
+            self._upd_pause()
+            if res == "kept" or (err and str(err) == "cancelled"):      # megszakítva: legközelebb új (számozott) név
+                self._stopped.update(self._norm_path(t) for t in targets)
             if err:
                 msg = str(err)
                 self._status(_("Megszakítva, a félkész fájl törölve." if msg == "cancelled" else "Hiba: %s" % msg.splitlines()[-1],
@@ -4664,11 +4994,11 @@ class FfmpegPanel:
                 self.mb.showinfo("FFmpeg", _("Megszakítva. Az addig kódolt rész (hanggal) elmentve:\n",
                                              "Cancelled. The part encoded so far (with audio) was saved:\n") + out)
             else:
-                self.v_prog.set(1.0)
+                self._bar_full()
                 self._status(_("Kész: ", "Done: ") + out)
                 self.mb.showinfo("FFmpeg", _("Kész:\n", "Done:\n") + out)
 
-        self._status(_("Átalakítás folyamatban…", "Converting…"))
+        self._status(_("Átalakítás folyamatban… → ", "Converting… → ") + os.path.basename(out))
         self._bg(work, done)
 
 
@@ -4958,6 +5288,7 @@ class VideoEditor:
         ttk.Label(top, text=_("Fájl", "File"), width=4).pack(side="left")
         ef = ttk.Entry(top, textvariable=P.v_src)
         ef.pack(side="left", fill="x", expand=True)
+        self.ef_src = ef
         ef.bind("<Return>", lambda e: self.load(True))      # a beírt/beillesztett útvonalat Enterre betölti
 
         # a kép és a hanghullám közti vonal húzható: az egyik nő, a másik csökken
@@ -5107,7 +5438,8 @@ class VideoEditor:
         ttk.Progressbar(pr, variable=P.v_prog, maximum=1.0).pack(side="left", fill="x", expand=True)
         self._btn(pr, _("Megszakít", "Cancel"), P.request_cancel, 11).pack(side="left", padx=4)
         self.f.winfo_toplevel().bind("<KeyPress>", self._key, add="+")
-        self.f.winfo_toplevel().bind("<Control-o>", lambda e: (self._browse(), "break")[1], add="+")
+        self.f.after_idle(self._install_space)
+        self.f.winfo_toplevel().bind("<Control-o>", lambda e: (self._ctrl_o(), "break")[1], add="+")
         self._msg(_("Kapcsold be a modult a Beállítás fülön, majd válassz videót.",
                     "Enable the module on the Setup tab, then choose a video."))
 
@@ -5139,6 +5471,13 @@ class VideoEditor:
             self.p._probe = None
             self.load(True)
 
+    def _ctrl_o(self):
+        w = self.p._fx_alive()
+        if w is not None and self.p.nb.select() == str(self.p.t_fx):
+            w.open_files()
+        else:
+            self._browse()
+
     # ---------------------------------------------------------------- betöltés
     def _setup_ok(self):
         P = self.p
@@ -5155,6 +5494,7 @@ class VideoEditor:
 
     def on_show(self):
         self.vc.focus_set()
+        self._install_space()
         P = self.p
         if self.info:
             a, b = parse_time(P.v_start.get()), parse_time(P.v_end.get())
@@ -5217,6 +5557,8 @@ class VideoEditor:
     # ---------------------------------------------------------------- idő, nézet
     def _snap(self, t):
         last = max(0.0, (round(self.dur * self.fps) - 1) / self.fps) if self.dur else max(0.0, t)
+        if self.dur and (t >= self.dur - 1e-3 or t > last + 0.5 / self.fps):
+            return self.dur                 # a kurzor a fájl legvégére is kiállhat (az utolsó kocka UTÁN)
         return min(max(0.0, round(t * self.fps) / self.fps), last)
 
     def _tw(self):
@@ -5598,11 +5940,22 @@ class VideoEditor:
     def _merge(rngs):
         out = []
         for a, b in sorted(rngs):
-            if out and a <= out[-1][1] + 1e-3:
+            if out and a < out[-1][1] - 1e-3:   # az érintkező szakaszok KÜLÖN maradnak
                 out[-1] = (out[-1][0], max(out[-1][1], b))
             else:
                 out.append((a, b))
         return out
+
+    def _add_range(self, a, b):
+        """Új szakasz a listára. Ha a széle legfeljebb kb. egy képkockányira van egy meglévő szakasz szélétől,
+        pontosan ahhoz igazodik (két egymás utáni darab lesz); a valódi átfedés továbbra is összeolvad."""
+        tol = 1.5 / self.fps
+        for sa, sb in self.segs:
+            if abs(a - sb) <= tol and b > sb:
+                a = sb
+            if abs(b - sa) <= tol and a < sa:
+                b = sa
+        return self._merge(self.segs + [(a, b)])
 
     def cut_remove(self):
         """A kijelölt A–B darabot a KIVÁGOTT szakaszok listájára teszi (az egymást átfedők összeolvadnak).
@@ -5616,7 +5969,7 @@ class VideoEditor:
             return
         before = self._snap_state()
         a, b = self.A, self.B
-        self.segs = self._merge(self.segs + [(a, b)])
+        self.segs = self._add_range(a, b)
         self.A = self.B = None
         self._marks_changed()
         self._refresh_segs()
@@ -5805,7 +6158,7 @@ class VideoEditor:
             self._status(_("Előbb jelöld ki a kezdetet és a véget (A és B).", "Set start and end first (A and B)."))
             return
         before = self._snap_state()
-        self.segs = self._merge(self.segs + [(self.A, self.B)])
+        self.segs = self._add_range(self.A, self.B)
         self.A = self.B = None
         self._marks_changed()
         self._refresh_segs()
@@ -5864,7 +6217,8 @@ class VideoEditor:
 
     def _frame_work(self, req, wk):
         _tok, src, t, W, H, vf = req
-        ss = max(0.0, t - 0.4 / self.fps)
+        last = max(0.0, (round(self.dur * self.fps) - 1) / self.fps)
+        ss = max(0.0, min(t, last) - 0.4 / self.fps)          # a fájl végén az utolsó képkocka látszik
         cmd = [self.ff.ffmpeg, "-v", "error", "-nostdin", "-ss", "%.3f" % ss, "-i", src, "-an", "-sn",
                "-frames:v", "1", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
         data = wk.run(cmd, 60)
@@ -6708,6 +7062,30 @@ class VideoEditor:
         self._refresh_segs()
         self._record(before)
         self._status(_("%d szakasz törölve.", "%d segment(s) removed.") % len(idxs))
+        return "break"
+
+    def _install_space(self):
+        """Szóköz = lejátszás / megállítás. Saját bindtag a lista ELEJÉN, így sem egy beviteli mező, sem egy
+        fókuszban lévő gomb, sem egy máshol megadott <space> kötés nem nyeli el előlünk."""
+        tag = "LvtEditorSpace%d" % id(self)
+        top = self.f.winfo_toplevel()
+        top.bind_class(tag, "<KeyPress-space>", self._space_key)
+        todo = [top]
+        while todo:
+            w = todo.pop()
+            if w.winfo_toplevel() is not top and str(w.winfo_toplevel()) != str(top):
+                continue                    # a párbeszédablakokhoz nem nyúlunk
+            tags = w.bindtags()
+            if tag not in tags:
+                w.bindtags((tag,) + tags)
+            todo.extend(w.winfo_children())
+
+    def _space_key(self, e):
+        if not self.info or self.p.nb.select() != str(self.f):
+            return None
+        if e.widget is self.ef_src or isinstance(e.widget, self.tk.Text):
+            return None                     # az útvonalban lehet szóköz
+        self.toggle()
         return "break"
 
     def _key(self, e):
