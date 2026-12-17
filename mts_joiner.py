@@ -4,7 +4,7 @@
 # SPDX-FileCopyrightText: 2026 szabiz <szabiz@yahoo.com>
 # Copyright (c) 2026 szabiz <szabiz@yahoo.com>
 """
-Lossless Video Toolkit 2.0 - lossless video joiner, extractor
+Lossless Video Toolkit 2.2 - lossless video joiner, extractor
 ===========================================================
 The joiner and extractor part uses only the Python standard library (tkinter, struct, threading).
 The additional modules (cutter, FFmpeg window, video effects, analyzer) launch the external FFmpeg and
@@ -50,6 +50,7 @@ import struct
 import queue
 import argparse
 import threading
+import time
 from collections import Counter, deque
 import math
 import base64
@@ -75,7 +76,7 @@ _U32 = struct.Struct(">I")
 
 # ------------------------------------------------- verzió / licenc / nyelv --
 
-__version__ = "2.0"
+__version__ = "2.2"
 # LVT-PATCH: icon+cutter v1
 AUTHOR = "szabiz"      # a szerzői jogi tulajdonos (Névjegy, Jogi és Licenc fül, MIT-szöveg)
 AUTHOR_EMAIL = "szabiz@yahoo.com"
@@ -122,7 +123,7 @@ SOFTWARE.
 
 _STR = {
     "hu": {
-        "title": "Lossless Video Toolkit 2.0 – veszteségmentes videó összefűző",
+        "title": "Lossless Video Toolkit 2.2 – veszteségmentes videó összefűző",
         "err_sync_k": "Szinkronvesztés a(z) %d. csomagnál (sérült fájl?)",
         "err_sync_file": "Szinkronvesztés a(z) %s fájlban",
         "err_small": "Túl kicsi fájl",
@@ -178,7 +179,7 @@ _STR = {
         "tab_comp": "Komponensek", "b_close": "Bezár",
     },
     "en": {
-        "title": "Lossless Video Toolkit 2.0 – lossless video joiner, muxer, demuxer",
+        "title": "Lossless Video Toolkit 2.2 – lossless video joiner, muxer, demuxer",
         "err_sync_k": "Sync lost at packet %d (damaged file?)",
         "err_sync_file": "Sync lost in file %s",
         "err_small": "File is too small",
@@ -212,7 +213,7 @@ _STR = {
         "l_audio": "   audio (PID 0x%X) at the seam: %+.1f ms, dropped PES: %d",
         "l_pcr": "   PCR jump at the seam (%+.1f ms) – discontinuity flag set",
         "l_done": "Done: %s",
-        "cli_desc": "Lossless Video Toolkit 2.0",
+        "cli_desc": "Lossless Video Toolkit 2.2",
         "b_add": "Add files…", "b_folder": "Add folder…",
         "b_remove": "Remove", "b_up": "▲ Up", "b_down": "▼ Down",
         "b_sort": "Sort by name", "b_clear": "Clear list",
@@ -1162,7 +1163,7 @@ _LSTR = {
         ),
         "legal_text": (
             "JOGI TUDNIVALÓK\n\n"
-            "Szerzői jog és licenc\nAz Lossless Video Toolkit 2.0 v%s szerzői jogi tulajdonosa: %s (Copyright (c) %s %s). A program az MIT licenc alatt szabadon használható, másolható, módosítható és terjeszthető. A licenc teljes szövegét – a szerzői jogi megjegyzéssel együtt – minden másolathoz vagy lényeges részéhez mellékelni kell (lásd a Licenc fület).\n\n"
+            "Szerzői jog és licenc\nAz Lossless Video Toolkit 2.2 v%s szerzői jogi tulajdonosa: %s (Copyright (c) %s %s). A program az MIT licenc alatt szabadon használható, másolható, módosítható és terjeszthető. A licenc teljes szövegét – a szerzői jogi megjegyzéssel együtt – minden másolathoz vagy lényeges részéhez mellékelni kell (lásd a Licenc fület).\n\n"
             "Garancia és felelősség\nA program „ahogy van” (AS IS) készült, kifejezett vagy hallgatólagos garancia nélkül. A szerző nem felel a program használatából eredő kárért vagy adatvesztésért. A program úgy készült, hogy a forrásfájlokat ne módosítsa, a kimenetet pedig új fájlba írja – fontos felvételekről ettől függetlenül mindig tarts másolatot.\n\n"
             "Tartalom és jogosultság\nA programot csak olyan felvételekkel használd, amelyekhez jogod van (saját felvétel, vagy a jogtulajdonos engedélye). A program nem kerüli meg a másolásvédelmet és nem fejt vissza titkosítást: a titkosított / másolásvédett tartalmat elutasítja (pl. DRM-es MP4-sáv, titkosított MPEG-PS). A felhasználó felel azért, hogy a használata megfeleljen a hatályos jogszabályoknak és a jogtulajdonosok feltételeinek.\n\n"
             "Szabványok és szabadalmak\nAz összefűző és a kinyerő saját kód, nyilvános műszaki specifikációk alapján készült (lásd a Komponensek fület); nem kódol és nem dekódol videót vagy hangot, csak az adatfolyam csomagjait másolja, és az időbélyegeket, számlálókat írja át. A Smart Cut, az FFmpeg-ablak, a képeffektek és az elemző külső FFmpeg-et indíthat, amely kódol és dekódol. A videó- és hangkodekekhez (pl. H.264/AVC, MPEG-2, AC-3, AAC, MP3, Opus) kapcsolódó szabadalmi és licenckérdések jellemzően a kodeket megvalósító termékek gyártóit és használóit érintik. Ha a programot kereskedelmi termék részeként terjeszted, kérj jogi tanácsot.\n\n"
@@ -1173,7 +1174,7 @@ _LSTR = {
         ),
     },
     "en": {
-        "b_help": "Help", "help_title": "Help – Lossless Video Toolkit 2.0", "tab_legal": "Legal",
+        "b_help": "Help", "help_title": "Help – Lossless Video Toolkit 2.2", "tab_legal": "Legal",
         "hl_E": "ERROR", "hl_W": "WARNING", "hl_R": "RED", "hl_Y": "YELLOW",
         "about_text": (
             "Lossless Video Toolkit v%s\n\n"
@@ -1332,7 +1333,7 @@ _VCAT = {
 _HELP = {
     "hu": [
         ("Első lépések", """## Mire való a program?
-Az Lossless Video Toolkit 2.0 több videófájlt fűz össze egyetlen folyamatos fájllá újrakódolás nélkül. Tipikus eset: a kamera a hosszú felvételt a fájlrendszer méretkorlátja miatt (pl. 4 GB) több fájlra darabolta, és ezeket szeretnéd visszaegyesíteni. A kép- és hangadat bájtra azonosan másolódik, ezért nincs minőségromlás; a program csak az időbélyegeket és a számlálókat számolja újra, hogy a lejátszó egyetlen folyamatos felvételnek lássa.
+Az Lossless Video Toolkit 2.2 több videófájlt fűz össze egyetlen folyamatos fájllá újrakódolás nélkül. Tipikus eset: a kamera a hosszú felvételt a fájlrendszer méretkorlátja miatt (pl. 4 GB) több fájlra darabolta, és ezeket szeretnéd visszaegyesíteni. A kép- és hangadat bájtra azonosan másolódik, ezért nincs minőségromlás; a program csak az időbélyegeket és a számlálókat számolja újra, hogy a lejátszó egyetlen folyamatos felvételnek lássa.
 
 ## Támogatott formátumok
 - AVCHD / MPEG-TS: .mts, .m2ts, .ts – a legteljesebb támogatás (H.264 videó, AC-3 hang)
@@ -1508,7 +1509,7 @@ Az összefűző a kiválasztott nyelv kódját a ~/.mts_joiner.cfg fájlba menti
     ],
     "en": [
         ("Getting started", """## What is this program for?
-Lossless Video Toolkit 2.0 joins several video files into one continuous file without re-encoding. Typical case: your camera split a long recording into several files because of the file-system size limit (e.g. 4 GB), and you want to put them back together. Picture and audio data are copied byte for byte, so there is no quality loss; the program only recalculates timestamps and counters so that a player sees one continuous recording.
+Lossless Video Toolkit 2.2 joins several video files into one continuous file without re-encoding. Typical case: your camera split a long recording into several files because of the file-system size limit (e.g. 4 GB), and you want to put them back together. Picture and audio data are copied byte for byte, so there is no quality loss; the program only recalculates timestamps and counters so that a player sees one continuous recording.
 
 ## Supported formats
 - AVCHD / MPEG-TS: .mts, .m2ts, .ts – the most complete support (H.264 video, AC-3 audio)
@@ -10213,7 +10214,23 @@ def run_gui():
             p = lvt_ffmpeg.open_window(self.root, tk, ttk, filedialog, _real_mb)
             self._ffwin = p.parent.winfo_toplevel() if p else None
 
+        def ffmpeg_panel(self):
+            """A nyitott FFmpeg-ablak panelje, vagy None."""
+            w = getattr(self, "_ffwin", None)
+            try:
+                if w is not None and w.winfo_exists():
+                    return getattr(w, "lvt_panel", None)
+            except tk.TclError:
+                pass
+            return None
+
         def switch_lang(self):
+            panel = self.ffmpeg_panel()
+            if panel is not None and panel.busy:      # a nyelvváltás az FFmpeg-ablakot is bezárná
+                messagebox.showwarning("FFmpeg", (
+                    "Az FFmpeg-ablakban átalakítás fut, a nyelvet utána lehet váltani." if LANG == "hu" else
+                    "A conversion is running in the FFmpeg window; switch the language after it finishes."))
+                return
             sel = [int(i) for i in self.tree.selection()]
             hw = getattr(self, "_help", None)          # a súgó nyelve is változik: zárjuk be
             if hw is not None:
@@ -10740,15 +10757,43 @@ def run_gui():
     messagebox.parent = root
     app = App(root)
 
-    def on_close():
+    closing = []
+
+    def working():
+        return app.joining or getattr(app, "t_busy", False)
+
+    def shut_down():
         app.cancel.set()
         app.t_cancel.set()
         if app.cutter is not None:
             app.cutter.cancel.set()
-        try:
-            root.destroy()
-        except tk.TclError:
-            pass
+        closing.append(True)
+        deadline = time.monotonic() + 10.0
+
+        def finish():                       # megvárja, hogy a leállított művelet rendesen befejeződjön
+            if working() and time.monotonic() < deadline:
+                root.after(100, finish)
+                return
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
+        finish()
+
+    def on_close():
+        if closing:
+            return
+        if working() and not messagebox.askyesno("Lossless Video Toolkit", (
+                "Még fut egy művelet!\n\nBiztosan bezárod a programot? A művelet leáll."
+                if LANG == "hu" else
+                "An operation is still running!\n\nClose the program anyway? The operation stops."),
+                icon="warning", default="no"):
+            return
+        panel = app.ffmpeg_panel()
+        if panel is not None:
+            panel.request_close(shut_down)  # futó átalakításnál rákérdez; „Nem” esetén minden marad
+        else:
+            shut_down()
     root.protocol("WM_DELETE_WINDOW", on_close)
     root.mainloop()
 
