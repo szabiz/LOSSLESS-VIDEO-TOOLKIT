@@ -92,7 +92,7 @@ import time
 import lvt_smartcut
 import lvt_iframe
 
-MODULE_VERSION = "2.1"
+MODULE_VERSION = "2.2"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".lvt_ffmpeg.json")
 LANG = "en"          # default UI language (English); "hu" = Magyar
 
@@ -166,6 +166,171 @@ def _suspend(procs, on):
         except (OSError, AttributeError, ValueError):
             pass
 
+
+
+# ---- hosszú átalakítás: alvás tiltása, gép leállítása, processzorkímélő mód ----
+def keep_awake(on):
+    """Amíg fut az átalakítás, a gép ne menjen magától alvó / hibernált állapotba (a kijelző kikapcsolhat).
+    Csak Windowson. Mindig ugyanabból a (Tk fő-) szálból hívandó."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        es_continuous, es_system_required = 0x80000000, 0x00000001
+        flags = es_continuous | (es_system_required if on else 0)
+        return bool(ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags)))
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def power_off(action):
+    """A gép kikapcsolása ("off") vagy hibernálása ("hib"). Hiba esetén a hibaüzenetet adja vissza, különben ""."""
+    if os.name == "nt":
+        cmd = ["shutdown", "/s", "/t", "0"] if action == "off" else ["shutdown", "/h"]
+    else:
+        cmd = ["systemctl", "poweroff" if action == "off" else "hibernate"]
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           creationflags=_NOWIN, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)
+    if r.returncode != 0:
+        raw = r.stderr or r.stdout or b""
+        return raw.decode("oem" if os.name == "nt" else "utf-8", "replace").strip() or "exit %d" % r.returncode
+    return ""
+
+
+class CpuLimiter:
+    """Processzorkímélő mód: az ffmpeg / vspipe folyamatok EGYÜTT legfeljebb a megadott százalékát
+    használhatják a teljes processzornak (Windows Job Object, kemény korlát; Windows 8-tól).
+    Futás közben is állítható. A program saját felületére és a lejátszásra nem hat."""
+
+    def __init__(self):
+        self._job = None
+        self._percent = 100                 # 100 = nincs korlát
+        self._lock = threading.Lock()
+
+    @property
+    def available(self):
+        return os.name == "nt"
+
+    def _kernel(self):
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k.SetInformationJobObject.restype = wintypes.BOOL
+        k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k.AssignProcessToJobObject.restype = wintypes.BOOL
+        k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        return k
+
+    def _apply(self):
+        """A korlát beírása a job objektumba (a zárat a hívó tartja). Siker: True."""
+        import ctypes
+
+        class _Rate(ctypes.Structure):      # JOBOBJECT_CPU_RATE_CONTROL_INFORMATION
+            _fields_ = [("ControlFlags", ctypes.c_uint32), ("CpuRate", ctypes.c_uint32)]
+
+        on = self._percent < 100
+        # 0x1 = ENABLE, 0x4 = HARD_CAP; a CpuRate század-százalékban értendő (90 % = 9000)
+        info = _Rate(0x1 | 0x4 if on else 0, int(self._percent * 100) if on else 0)
+        cls = 15                            # JobObjectCpuRateControlInformation
+        return bool(self._kernel().SetInformationJobObject(self._job, cls, ctypes.byref(info), ctypes.sizeof(info)))
+
+    def set_percent(self, percent):
+        with self._lock:
+            self._percent = max(5, min(100, int(percent)))
+            if self._job:
+                try:
+                    self._apply()
+                except (OSError, AttributeError, ValueError):
+                    pass
+
+    def add(self, proc):
+        """Egy frissen indított kódoló folyamat felvétele a korlát alá."""
+        if not self.available:
+            return
+        with self._lock:
+            try:
+                if not self._job:
+                    if self._percent >= 100:
+                        return              # kikapcsolt módnál nincs job objektum
+                    self._job = self._kernel().CreateJobObjectW(None, None)
+                    if not self._job:
+                        return
+                    self._apply()
+                self._kernel().AssignProcessToJobObject(self._job, int(proc._handle))
+            except (OSError, AttributeError, ValueError):
+                pass
+
+
+CPU_LIMITER = CpuLimiter()
+CPU_LEVELS = (95, 90, 80, 70, 50)
+
+
+def fmt_dur(sec):
+    """Időtartam ó:pp:mm alakban."""
+    sec = max(0, int(round(sec)))
+    return "%d:%02d:%02d" % (sec // 3600, sec // 60 % 60, sec % 60)
+
+
+class RunClock:
+    """Az átalakítás eltelt ideje (a szünetek nélkül) és a becsült hátralévő idő."""
+    WINDOW = 90.0       # a becslés az utolsó ennyi másodperc tempóját nézi
+
+    def __init__(self, now=time.monotonic):
+        self._now = now
+        self.start()
+
+    def start(self):
+        self.t0 = self._now()
+        self.paused_total = 0.0
+        self._paused_at = None
+        self.frac = 0.0
+        self._hist = [(0.0, 0.0)]           # (eltelt idő, készültség)
+
+    def set_paused(self, on):
+        now = self._now()
+        if on and self._paused_at is None:
+            self._paused_at = now
+        elif not on and self._paused_at is not None:
+            self.paused_total += now - self._paused_at
+            self._paused_at = None
+
+    def paused_time(self):
+        return self.paused_total + (self._now() - self._paused_at if self._paused_at is not None else 0.0)
+
+    def elapsed(self):
+        return self._now() - self.t0 - self.paused_time()
+
+    def update(self, frac):
+        self.frac = frac
+        t = self.elapsed()
+        if t - self._hist[-1][0] >= 1.0:
+            self._hist.append((t, frac))
+            while len(self._hist) > 2 and t - self._hist[1][0] >= self.WINDOW:
+                del self._hist[0]
+
+    def remaining(self):
+        """Hátralévő másodpercek, vagy None, amíg nem becsülhető."""
+        t, f = self.elapsed(), self.frac
+        if t < 3.0 or f < 0.005 or f >= 1.0:
+            return None
+        t_old, f_old = self._hist[0]
+        if t - t_old >= 10.0 and f > f_old:
+            return (1.0 - f) * (t - t_old) / (f - f_old)
+        return (1.0 - f) * t / f
+
+
+def job_progress(jobs):
+    """(sorszám, a munkán belüli arány) -> teljes készültség; a munkák a hosszukkal súlyozva."""
+    w = [float(t) if t and t > 0 else 0.0 for _c, t in jobs]
+    if not all(w):
+        w = [1.0] * len(jobs)
+    total = sum(w) or 1.0
+    return lambda i, fr: (sum(w[:i]) + fr * w[i]) / total
 
 
 class _MultitrackHost:
@@ -820,6 +985,7 @@ class _PipeRun:
 
     def _spawn(self, cmd, **kw):
         pr = subprocess.Popen(cmd, creationflags=_NOWIN, **kw)
+        CPU_LIMITER.add(pr)
         with self.lock:
             self.procs.append(pr)
         return pr
@@ -1861,6 +2027,8 @@ class FFmpeg:
             if pipe:
                 pipe.kill()
             raise FFError(str(e))
+        if not pipe:
+            CPU_LIMITER.add(p)              # a PipeCmd folyamatait a _PipeRun._spawn veszi fel
         if cancel is not None and hasattr(cancel, "attach"):
             cancel.attach((lambda: list(pipe.procs)) if pipe else (lambda: [p]))
         tail = []
@@ -2515,6 +2683,21 @@ class FfmpegPanel:
         self.v_loop = tk.BooleanVar(master=parent, value=False)
         self.v_status = V(value="")
         self.v_prog = tk.DoubleVar(master=parent, value=0.0)
+        self.v_elapsed, self.v_remain = tk.StringVar(master=parent), tk.StringVar(master=parent)
+        self.clock = RunClock()
+        self._ticking = False
+        self._done_win = None
+        self._closing = False
+        # „Ha kész” teendő: szándékosan nem mentődik, minden induláskor a „ne csináljon semmit” az alap
+        self.after_labels = [_("Ne csináljon semmit", "Do nothing"), _("Kapcsolja ki a gépet", "Shut down the PC"),
+                             _("Hibernálja a gépet", "Hibernate the PC")]
+        self.v_after_done = tk.StringVar(master=parent, value=self.after_labels[0])
+        try:
+            pct = int(self.cfg.get("cpu_limit", 90))
+        except (TypeError, ValueError):
+            pct = 90
+        self.v_cpu_on = tk.BooleanVar(master=parent, value=bool(self.cfg.get("cpu_saver", False)))
+        self.v_cpu_pct = tk.IntVar(master=parent, value=pct if pct in CPU_LEVELS else 90)
         self.v_start = V(value="" if start is None else fmt_time(start))
         self.v_end = V(value="" if end is None else fmt_time(end))
         self.v_qmode = V(value="join")      # a lista több eleménél: "join" = egy fájlba fűzve, "sep" = külön fájlok (_001, _002…)
@@ -3015,7 +3198,29 @@ class FfmpegPanel:
         self.btn_pause.pack(side="left", padx=(0, 6))
         self.btn_pause.state(["disabled"])
         ttk.Button(r6, text=_("Megszakít", "Cancel"), command=self.request_cancel).pack(side="left")
-        ttk.Progressbar(f, variable=self.v_prog, maximum=1.0).pack(fill="x", pady=(5, 5))
+        ttk.Label(r6, text=_("Ha kész:", "When done:")).pack(side="left", padx=(14, 4))
+        ttk.Combobox(r6, textvariable=self.v_after_done, values=self.after_labels, state="readonly",
+                     width=22).pack(side="left")
+        r7 = ttk.Frame(f)
+        r7.pack(fill="x")
+        ttk.Checkbutton(r7, text=_("Processzorkímélő mód", "CPU saver mode"), variable=self.v_cpu_on,
+                        command=self._cpu_changed).pack(side="left")
+        ttk.Label(r7, text=_("legfeljebb:", "at most:")).pack(side="left", padx=(10, 2))
+        self._cpu_radios = []
+        for pct in CPU_LEVELS:
+            rb = ttk.Radiobutton(r7, text="%d%%" % pct, value=pct, variable=self.v_cpu_pct, command=self._cpu_changed)
+            rb.pack(side="left", padx=3)
+            self._cpu_radios.append(rb)
+        self._cpu_changed(save=False)
+        row = self._progress_row(f)
+        row.pack(anchor="w", pady=(5, 5))
+        cv = f.master                           # az oldal görgetővászna
+        row.update_idletasks()
+        row.configure(height=row.winfo_reqheight())
+        row.pack_propagate(False)
+        # a sor mindig a LÁTHATÓ szélességhez igazodik (nem a görgethető tartalométhoz), hogy a jobb végén
+        # a hátralévő idő keskeny ablakban is látszódjon
+        cv.bind("<Configure>", lambda e: row.configure(width=max(320, e.width - 20)), add="+")
         self.ent_cmd = ttk.Entry(f, textvariable=self.v_cmd, state="readonly")
 
         def _cmd_vis(*_a):
@@ -3060,6 +3265,144 @@ class FfmpegPanel:
             if w is not None and w._playing:
                 w._stop_play()
 
+    # ---- idő, alvás tiltása, „Ha kész” ----
+    def _progress_row(self, parent):
+        """Folyamatsáv: a bal végén az eltelt, a jobb végén a hátralévő idő."""
+        ttk = self.ttk
+        r = ttk.Frame(parent)
+        ttk.Label(r, textvariable=self.v_elapsed).pack(side="left", padx=(0, 6))
+        ttk.Label(r, textvariable=self.v_remain).pack(side="right", padx=(6, 0))
+        ttk.Progressbar(r, variable=self.v_prog, maximum=1.0).pack(side="left", fill="x", expand=True)
+        return r
+
+    def _cpu_changed(self, save=True):
+        on, pct = bool(self.v_cpu_on.get()), int(self.v_cpu_pct.get())
+        for rb in self._cpu_radios:
+            rb.state(["!disabled"] if on else ["disabled"])
+        CPU_LIMITER.set_percent(pct if on else 100)     # futó átalakításnál is azonnal érvényes
+        if save:
+            self.cfg["cpu_saver"], self.cfg["cpu_limit"] = on, pct
+            save_config(self.cfg)
+
+    def _set_progress(self, frac):
+        self.v_prog.set(frac)
+        self.clock.update(frac)
+
+    def _show_times(self):
+        self.v_elapsed.set(_("Eltelt: ", "Elapsed: ") + fmt_dur(self.clock.elapsed()))
+        left = self.clock.remaining()
+        if self.clock.frac >= 0.999:
+            txt = _("befejezés…", "finishing…")
+        elif left is None:
+            txt = _("számolás…", "estimating…")
+        else:
+            txt = "~" + fmt_dur(left)
+        self.v_remain.set(_("Hátravan: ", "Left: ") + txt)
+
+    def _run_started(self):
+        self._close_done_win()                  # új futás: a függő kikapcsolás visszavonva
+        self.clock.start()
+        keep_awake(True)
+        self._show_times()
+        if not self._ticking:
+            self._ticking = True
+            self.parent.after(500, self._tick_clock)
+
+    def _tick_clock(self):
+        if not self.busy:
+            self._ticking = False
+            return
+        self._show_times()
+        self.parent.after(500, self._tick_clock)
+
+    def _run_finished(self):
+        self.clock.set_paused(False)
+        keep_awake(False)
+        self.v_elapsed.set(_("Eltelt: ", "Elapsed: ") + fmt_dur(self.clock.elapsed()))
+        self.v_remain.set("")
+
+    def _close_done_win(self):
+        w, self._done_win = self._done_win, None
+        if w is not None:
+            try:
+                w.destroy()
+            except Exception:       # noqa
+                pass
+
+    def _done_dialog(self, out):
+        """„Kész” ablak az eltelt idővel. Ha a „Ha kész” teendő kikapcsolás / hibernálás, 60 mp-es
+        visszaszámlálás indul, amely a „Mégsem” gombbal leállítható."""
+        tk, ttk = self.tk, self.ttk
+        self._close_done_win()
+        try:
+            idx = self.after_labels.index(self.v_after_done.get())
+        except ValueError:
+            idx = 0
+        action = ("", "off", "hib")[idx]
+        top = self.parent.winfo_toplevel()
+        w = self._done_win = tk.Toplevel(top)
+        w.title(_("Kész", "Done"))
+        w.resizable(False, False)
+        f = ttk.Frame(w, padding=16)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=_("Kész!", "Done!"), font=("TkDefaultFont", 14, "bold")).pack()
+        txt = _("Az átalakítás ideje: ", "Conversion took: ") + fmt_dur(self.clock.elapsed())
+        if self.clock.paused_total >= 1:
+            txt += _("\n(szünet: ", "\n(paused: ") + fmt_dur(self.clock.paused_total) + ")"
+        ttk.Label(f, text=txt, justify="center").pack(pady=(8, 4))
+        ttk.Label(f, text=out, wraplength=420, justify="center").pack(pady=(0, 10))
+        row = ttk.Frame(f)
+
+        def go():
+            self._close_done_win()
+            err = power_off(action)
+            if err:
+                self.mb.showwarning("FFmpeg", (_("A gép kikapcsolása nem sikerült:\n\n", "Could not shut down the PC:\n\n")
+                                               if action == "off" else
+                                               _("A hibernálás nem sikerült (lehet, hogy a Windowsban ki van kapcsolva):\n\n",
+                                                 "Hibernation failed (it may be turned off in Windows):\n\n")) + err)
+
+        if action:
+            count = tk.StringVar(master=w)
+            ttk.Label(f, textvariable=count).pack(pady=(0, 8))
+            what = (_("A gép kikapcsol", "The PC will shut down") if action == "off"
+                    else _("A gép hibernál", "The PC will hibernate"))
+            ttk.Button(row, text=_("OK – most azonnal", "OK – do it now"), command=go).pack(side="left", padx=4)
+            stop = ttk.Button(row, text=_("Mégsem", "Don't"), command=self._close_done_win)
+            stop.pack(side="left", padx=4)
+            stop.focus_set()
+            w.bind("<Return>", lambda e: self._close_done_win())
+
+            def tick(left):
+                if self._done_win is not w:
+                    return
+                if left <= 0:
+                    go()
+                    return
+                count.set("%s %d %s" % (what, left, _("másodperc múlva.", "seconds from now.")))
+                w.after(1000, tick, left - 1)
+            tick(60)
+        else:
+            ok = ttk.Button(row, text="OK", command=self._close_done_win)
+            ok.pack()
+            ok.focus_set()
+            w.bind("<Return>", lambda e: self._close_done_win())
+        row.pack()
+        w.bind("<Escape>", lambda e: self._close_done_win())
+        w.protocol("WM_DELETE_WINDOW", self._close_done_win)
+        w.update_idletasks()
+        x = top.winfo_rootx() + max(0, (top.winfo_width() - w.winfo_reqwidth()) // 2)
+        y = top.winfo_rooty() + max(0, (top.winfo_height() - w.winfo_reqheight()) // 2)
+        w.geometry("+%d+%d" % (x, y))
+        try:
+            if top.state() == "iconic":
+                top.deiconify()
+            w.lift()
+            w.attributes("-topmost", True)      # felugrik akkor is, ha más program van elöl
+            w.bell()
+        except Exception:       # noqa
+            pass
+
     def toggle_pause(self):
         """„Szünet / Folytatás” gomb: a futó átalakítás felfüggesztése, majd folytatása ugyanonnan."""
         c = self.cancel
@@ -3067,9 +3410,13 @@ class FfmpegPanel:
             return
         if c.paused:
             c.resume()
+            self.clock.set_paused(False)
+            keep_awake(True)
             self._status(_("Átalakítás folytatva.", "Conversion resumed."))
         else:
             c.pause()
+            self.clock.set_paused(True)
+            keep_awake(False)
             self._status(_("Szüneteltetve – a Folytatás gombbal megy tovább.", "Paused – press Resume to continue."))
         self._upd_pause()
 
@@ -3096,7 +3443,35 @@ class FfmpegPanel:
             c.keep = bool(r)
         c.set()
 
+    def request_close(self, destroy):
+        """Az ablak bezárása (X). Futó átalakítás közben előbb megkérdezi; „Igen” esetén leállítja,
+        megvárja, hogy a folyamatok befejeződjenek és a félkész fájl törlődjön, és csak utána zár be."""
+        if self._closing:
+            return
+        if self.busy:
+            if not self.mb.askyesno("FFmpeg", _(
+                    "Még fut az átalakítás!\n\nBiztosan bezárod a programot? Az átalakítás leáll, a félkész fájl törlődik.",
+                    "A conversion is still running!\n\nClose the program anyway? The conversion stops and the "
+                    "unfinished file is deleted."), icon="warning", default="no"):
+                return
+        self._closing = True
+        deadline = time.monotonic() + 10.0
+
+        def finish():
+            if self.busy and time.monotonic() < deadline:
+                self.parent.after(100, finish)
+                return
+            self.close()
+            destroy()
+
+        if self.busy:
+            self.cancel.keep = False
+            self.cancel.set()               # szüneteltetett folyamatot is továbbenged, hogy leállhasson
+        finish()
+
     def close(self):
+        self._close_done_win()
+        keep_awake(False)
         self.cancel.set()
         self.stop_play()
         try:
@@ -4719,6 +5094,7 @@ class FfmpegPanel:
         self.txt_log.delete("1.0", "end")
         self.btn_run.state(["disabled"])
         self._upd_pause()
+        self._run_started()
         self.cancel.has_final = True        # amíg a munkák össze nem állnak, nincs részmentés
         targets, self._run_targets = self._run_targets, []
 
@@ -4731,12 +5107,12 @@ class FfmpegPanel:
                     self.q.put((lambda r, e: self._status(_(
                         "Pontos másolásos vágás (Smart): csak a vágásszélek kódolódnak újra, nincs pre-roll.",
                         "Exact stream-copy cut (Smart): only the cut edges are re-encoded, no pre-roll.")), None, None))
-                n = len(jobs)
+                overall = job_progress(jobs)
                 kept = False
                 try:
                     for i, (cmd, total) in enumerate(jobs):
                         ff.run_convert(cmd, total,
-                                       lambda fr, i=i: self.q.put((lambda r, e, v=(i + fr) / n: self.v_prog.set(v), None, None)),
+                                       lambda fr, i=i: self.q.put((lambda r, e, v=overall(i, fr): self._set_progress(v), None, None)),
                                        lambda s: self.q.put((lambda r, e, s=s: self._log_line(s), None, None)),
                                        self.cancel)
                 except FFError as e:
@@ -4755,6 +5131,7 @@ class FfmpegPanel:
             self.btn_run.state(["!disabled"])
             self.cancel.resume()
             self._upd_pause()
+            self._run_finished()
             if res == "kept" or (err and str(err) == "cancelled"):      # megszakítva: legközelebb új (számozott) név
                 self._stopped.update(self._norm_path(t) for t in targets)
             if err:
@@ -4770,7 +5147,7 @@ class FfmpegPanel:
             else:
                 self._bar_full()
                 self._status(_("Kész: ", "Done: ") + out)
-                self.mb.showinfo("FFmpeg", _("Kész:\n", "Done:\n") + out)
+                self._done_dialog(out)
 
         self._status(_("Kulcskocka-elemzés és átalakítás folyamatban… → ", "Analysing keyframes and converting… → ") + os.path.basename(out))
         self._bg(work, done)
@@ -4952,8 +5329,9 @@ class FfmpegPanel:
         self.txt_log.delete("1.0", "end")
         self.btn_run.state(["disabled"])
         self._upd_pause()
+        self._run_started()
         self.cancel.has_final = bool(final)
-        n = len(jobs)
+        overall = job_progress(jobs)
         targets, self._run_targets = self._run_targets, []
 
         def work():
@@ -4962,7 +5340,7 @@ class FfmpegPanel:
                 try:
                     for i, (cmd, total) in enumerate(jobs):
                         ff.run_convert(cmd, total,
-                                       lambda fr, i=i: self.q.put((lambda r, e, v=(i + fr) / n: self.v_prog.set(v), None, None)),
+                                       lambda fr, i=i: self.q.put((lambda r, e, v=overall(i, fr): self._set_progress(v), None, None)),
                                        lambda s: self.q.put((lambda r, e, s=s: self._log_line(s), None, None)),
                                        self.cancel)
                 except FFError as e:
@@ -4981,6 +5359,7 @@ class FfmpegPanel:
             self.btn_run.state(["!disabled"])
             self.cancel.resume()
             self._upd_pause()
+            self._run_finished()
             if res == "kept" or (err and str(err) == "cancelled"):      # megszakítva: legközelebb új (számozott) név
                 self._stopped.update(self._norm_path(t) for t in targets)
             if err:
@@ -4996,7 +5375,7 @@ class FfmpegPanel:
             else:
                 self._bar_full()
                 self._status(_("Kész: ", "Done: ") + out)
-                self.mb.showinfo("FFmpeg", _("Kész:\n", "Done:\n") + out)
+                self._done_dialog(out)
 
         self._status(_("Átalakítás folyamatban… → ", "Converting… → ") + os.path.basename(out))
         self._bg(work, done)
@@ -5435,7 +5814,7 @@ class VideoEditor:
         self._btn(ex, _("Teljes fájl a kivágások NÉLKÜL", "Whole file WITHOUT the cut-outs"), lambda: self.export("rest"), 30).pack(fill="x", pady=1)
         pr = ttk.Frame(f)
         pr.pack(fill="x", pady=2)
-        ttk.Progressbar(pr, variable=P.v_prog, maximum=1.0).pack(side="left", fill="x", expand=True)
+        P._progress_row(pr).pack(side="left", fill="x", expand=True)
         self._btn(pr, _("Megszakít", "Cancel"), P.request_cancel, 11).pack(side="left", padx=4)
         self.f.winfo_toplevel().bind("<KeyPress>", self._key, add="+")
         self.f.after_idle(self._install_space)
@@ -7890,7 +8269,8 @@ def open_window(master, tk, ttk, filedialog, messagebox, path="", t=0.0, start=N
     win.title("FFmpeg – %s" % _("előnézet és átalakítás (opcionális)", "preview and convert (optional)"))
     win.geometry("1000x880")
     panel = FfmpegPanel(win, tk, ttk, filedialog, messagebox, path, t, start, end)
-    win.protocol("WM_DELETE_WINDOW", lambda: (panel.close(), win.destroy()))
+    win.lvt_panel = panel       # a hívó program (mts_joiner) ezen át látja, fut-e átalakítás
+    win.protocol("WM_DELETE_WINDOW", lambda: panel.request_close(win.destroy))
     return panel
 
 
@@ -7908,7 +8288,7 @@ def main(argv=None):
             return 0
         accept_license()     # önálló indításnál is ugyanaz a jelzőfájl a mérvadó
     panel = FfmpegPanel(root, tk, ttk, filedialog, messagebox, argv[0] if argv else "")
-    root.protocol("WM_DELETE_WINDOW", lambda: (panel.close(), root.destroy()))
+    root.protocol("WM_DELETE_WINDOW", lambda: panel.request_close(root.destroy))
     root.mainloop()
     return 0
 
